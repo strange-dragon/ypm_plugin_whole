@@ -50,12 +50,49 @@ YesPlayMusic 3.x 的音乐源插件。**同一个音乐源里同时提供本地�
 
 ## 安装
 
-需要 YesPlayMusic **3.0.0 或更新版本**。
+需要 YesPlayMusic **3.0.0 或更新版本**；本机建议装有 Python 3（本地曲库和本地播放用，不装仍可在线播放）。
 
-1. `设置 → 插件 → 从本地文件夹安装…`，选择本插件目录（含 `plugin.json` 这一层）。
-2. 权限确认里点同意。
-3. `设置 → 插件 → 本插件 → ⋯` 勾选「允许运行本机程序」（本地音乐和 YT Music 都要用）。
-4. 左下角头像切换到「本地 + 网易云 · 智能换源」。
+### 方式一：粘贴链接安装（推荐）
+
+1. 打开 YesPlayMusic → `设置 → 插件`。
+2. 点右上角「安装插件」，粘贴：
+
+   ```
+   github.com/strange-dragon/ypm_plugin_whole
+   ```
+
+3. 弹窗会显示来源、最新 Release 版本、简介和下面这些权限，确认后点「安装」。
+4. 装好后在插件卡片的 `⋯` 菜单里勾选 **允许运行本机程序**（本地音乐需要；不勾只是没有本地曲库）。
+5. 点左下角头像（或 `设置 → 插件 → 音乐来源`）切到 **本地 + 网易云 · 智能换源**。
+
+### 方式二：本地文件夹安装
+
+到 [Releases](https://github.com/strange-dragon/ypm_plugin_whole/releases) 下载最新 zip 解压，在 `设置 → 插件 → 安装插件 → 从本地文件夹安装…` 里选择含 `plugin.json` 的那层目录。
+
+### 安装弹窗里的权限说明
+
+| 弹窗里看到的权限 | 实际用来做什么 |
+|---|---|
+| 网络：`interfacepc.music.163.com`、`music.163.com` | 网易云搜索、歌词、歌曲详情、扫码登录 |
+| 网络：`*.music.126.net` | 播放前探测网易云免费直链是否有效 |
+| 网络：`*.kuwo.cn` | 酷我搜索与获取播放直链（换源主力） |
+| 网络：`api.bilibili.com`、`*.bilivideo.com`、`*.mcdn.bilivideo.cn` | B 站搜索、获取 DASH 音频直链并探测 |
+| 网络：`*.googlevideo.com` | 探测 YouTube Music 经 `yt-dlp` 取得的直链（可选） |
+| 本机程序：`python3` | 扫描播放器配置的本地音乐文件夹，并提供本机 HTTP 播放服务（`helper/`） |
+| 本机程序：`yt-dlp` | 可选。装了才启用 YouTube Music 音源，未安装自动跳过 |
+| 网易云账号登录 | 扫码登录后显示红心歌曲、收藏 / 创建歌单，并提高网易云直链成功率；不登录也能搜索和换源 |
+| 插件数据存储 | 只保存登录 Cookie、直链缓存、本地曲库扫描结果，位于插件自己的数据目录 |
+
+所有网络请求只访问上表域名；本地音乐目录不额外申请文件读取权限，由 `helper/` 在获得「允许运行本机程序」后读取。
+
+### 为什么「官方插件」页里找不到本插件
+
+`设置 → 插件` 的「官方」页是客户端内置的固定清单（Plex / Jellyfin / Emby / Subsonic / Discord / Last.fm / ListenBrainz / WebDAV），**只列 YesPlayMusic 官方维护的插件**，第三方插件无法加入。第三方插件有两个入口：
+
+- 插件页右上角的「找插件」按钮：打开 GitHub 的 `yesplaymusic-plugin` 话题搜索；
+- 社区插件目录（实时抓取同一话题）：<https://aliuxq.github.io/yesplaymusic-plugins/>
+
+本仓库已添加 `yesplaymusic-plugin` 话题，并发布带 zip 的 Release，可以直接被上述入口和社区目录检索到。
 
 ## 本地音乐（不用单独设置）
 

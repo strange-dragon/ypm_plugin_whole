@@ -1,28 +1,28 @@
 {
   "id": "purewhite.unlock",
   "name": "本地 + 网易云 · 智能换源",
-  "version": "0.4.0",
-  "description": "同一音乐源里播放本地音乐与网易云曲库；本地曲库自动复用播放器配置，网易云支持扫码登录，会员/版权/变灰歌曲自动换源。",
+  "version": "0.4.1",
+  "description": "一个音源同时听本地音乐与网易云：本地曲库自动复用播放器里的音乐文件夹，网易云支持扫码登录查看红心与歌单；会员、版权或变灰歌曲自动从网易云免费直链、酷我、B站、YouTube Music 换源播放，按歌名、歌手、时长严格匹配，不播翻唱和试听片段。",
   "author": "purewhite",
+  "repository": "https://github.com/strange-dragon/ypm_plugin_whole",
+  "icon": "icon.png",
   "minAppVersion": "3.0.0",
   "main": "index.js",
   "playback": "stream",
   "permissions": {
     "network": [
       "interfacepc.music.163.com",
-      "interface.music.163.com",
+      "music.163.com",
       "*.music.126.net",
       "*.kuwo.cn",
-      "*.kugou.com",
       "api.bilibili.com",
       "*.bilivideo.com",
       "*.mcdn.bilivideo.cn",
-      "127.0.0.1",
-      "music.163.com"
+      "*.googlevideo.com"
     ],
     "process": [
-      "yt-dlp",
-      "python3"
+      "python3",
+      "yt-dlp"
     ]
   }
 }
