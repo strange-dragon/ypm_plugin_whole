@@ -45,9 +45,6 @@ export default {
   async resolve(ctx) {
     const track = ctx?.track;
     if (!track?.name) return null;
-    // 用户没允许运行本机程序时不尝试，避免每次都抛错拖慢网关。
-    if (!flagAllowed()) return null;
-
     const wantArtist = artistText(track);
     const wantSec = Math.round((Number(track.duration) || 0) / 1000);
     for (const keyword of keywordVariants(track)) {
@@ -102,11 +99,3 @@ export default {
   },
 };
 
-// host.setting 未在模块顶层调用，避免加载期依赖宿主状态。
-function flagAllowed() {
-  try {
-    return host.setting("ytmusic") === "true";
-  } catch (_) {
-    return false;
-  }
-}

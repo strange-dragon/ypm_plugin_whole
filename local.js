@@ -14,17 +14,14 @@ let helperError = "";     // 最近一次 helper 错误（展示给用户）
 
 const SCAN_TTL = 3 * 60 * 1000;
 
-function setting(key, fallback = "") {
-  const value = host.setting(key);
-  return value === "" || value == null ? fallback : String(value);
-}
-
+// 本地音乐直接复用播放器配置：scan.py --auto 读取播放器的 musicFolders（未设置时用 ~/Music、~/Documents/Music）。
 export function enabled() {
-  return setting("localEnabled") === "true";
+  return true;
 }
 
-export function musicDir() {
-  return setting("localDir").trim();
+export function musicDirs() {
+  const dirs = host.storage.get("localFolders");
+  return Array.isArray(dirs) ? dirs.map(String) : [];
 }
 
 function fail(code, message) {
@@ -60,16 +57,13 @@ async function readAllLines(proc, timeoutMs = 25000) {
   }
 }
 
-// 扫描目录，返回 [{key,path,name,artists,album,duration,size,year}]
+// 扫描播放器配置的音乐目录，返回 [{key,path,rel,root,name,artists,album,duration,size,year}]
 export async function scan({ force = false } = {}) {
-  if (!enabled()) return [];
-  const dir = musicDir();
-  if (!dir) return [];
   if (!force && tracks && Date.now() - tracksAt < SCAN_TTL) return tracks;
 
   let proc;
   try {
-    proc = host.spawn("python3", [SCAN(), dir]);
+    proc = host.spawn("python3", [SCAN(), "--auto"]);
   } catch (error) {
     helperError = "未允许运行本机程序，无法读取本地音乐。请在插件菜单里允许运行本机程序。";
     console.warn(`[unlock] local scan spawn failed: ${error?.message || error}`);
@@ -78,12 +72,11 @@ export async function scan({ force = false } = {}) {
 
   const lines = await readAllLines(proc, 40000);
   const out = [];
-  let root = dir;
   for (const line of lines) {
     let row;
     try { row = JSON.parse(line); } catch (_) { continue; }
     if (row.__done__) {
-      root = row.root || root;
+      try { host.storage.set("localFolders", Array.isArray(row.folders) ? row.folders : []); } catch (_) {}
       continue;
     }
     if (row.error) {
@@ -95,8 +88,7 @@ export async function scan({ force = false } = {}) {
   helperError = "";
   tracks = out;
   tracksAt = Date.now();
-  try { host.storage.set("localDirRoot", root); } catch (_) {}
-  console.info(`[unlock] local scan: ${out.length} tracks from ${dir}`);
+  console.info(`[unlock] local scan: ${out.length} tracks from ${musicDirs().join(", ") || "无目录"}`);
   return out;
 }
 
@@ -109,8 +101,6 @@ export async function ensureServer() {
   if (server?.proc) return server;
   if (serverTask) return serverTask;
   serverTask = (async () => {
-    const dir = musicDir();
-    if (!dir) return null;
     // token 固定存本地，避免每次启动换 token 导致缓存的 URL 失效。
     let token = host.storage.get("localToken");
     if (!token) {
@@ -119,7 +109,7 @@ export async function ensureServer() {
     }
     let proc;
     try {
-      proc = host.spawn("python3", [SERVE(), dir, "0", token]);
+      proc = host.spawn("python3", [SERVE(), "0", token, "--auto"]);
     } catch (error) {
       helperError = "未允许运行本机程序，无法播放本地文件。请在插件菜单里允许运行本机程序。";
       console.warn(`[unlock] local serve spawn failed: ${error?.message || error}`);
@@ -200,12 +190,11 @@ export async function streamOf(id, requestedQuality = "high") {
   const srv = await ensureServer();
   if (!srv) fail("unavailable", helperError || "本地播放服务不可用");
 
-  // 用相对路径拼 URL，避免把绝对路径整段暴露在地址里。
-  const root = host.storage.get("localDirRoot") || musicDir();
-  let rel = row.path;
-  if (root && rel.startsWith(root)) rel = rel.slice(root.length).replace(/^[\/\\]+/, "");
+  // URL 只带目录序号和相对路径，不暴露绝对路径：/track/<key>/<rootIndex>/<relpath>
+  const rootIndex = Number(row.root) || 0;
+  const rel = String(row.rel || String(row.path).split(/[\/\\]/).pop() || "");
   const encoded = rel.split(/[\/\\]/).map((seg) => encodeURIComponent(seg)).join("/");
-  const url = `${srv.base}/track/${encodeURIComponent(key)}/${encoded}?token=${encodeURIComponent(srv.token)}`;
+  const url = `${srv.base}/track/${encodeURIComponent(key)}/${rootIndex}/${encoded}?token=${encodeURIComponent(srv.token)}`;
 
   const ext = String(row.path).split(".").pop().toLowerCase();
   const type = ({ mp3: "mp3", flac: "flac", m4a: "m4a", ogg: "ogg", opus: "ogg",
@@ -221,7 +210,7 @@ export async function streamOf(id, requestedQuality = "high") {
 export function status() {
   return {
     enabled: enabled(),
-    dir: musicDir(),
+    dirs: musicDirs(),
     count: cachedTracks().length,
     scannedAt: tracksAt,
     serverPort: server?.port || 0,

@@ -1,6 +1,5 @@
 // 音源网关：网易云免费直链 → 酷我(移动/波点) → B站 → YT Music(yt-dlp)。
 // 逐个解析候选地址 → 播放前探测 → 自动回退；带缓存、熔断、并发合并。
-import { flag } from "./i18n.js";
 import { probe } from "./core/probe.js";
 import { cachedStream, clearStream, recentFailure, rememberFailure, rememberStream } from "./core/cache.js";
 import * as health from "./core/health.js";
@@ -55,19 +54,14 @@ export function resolveStream(options = {}) {
 }
 
 function orderedProviders() {
-  const disabled = {
-    kuwo: flag("disableKuwo"),
-    bilibili: flag("disableBilibili"),
-    ytmusic: flag("disableYtmusic"),
-  };
-  return ALL.filter((p) => !disabled[p.family]);
+  return ALL;
 }
 
 async function resolveOnce({ track, quality = "high" } = {}) {
   const trackId = String(track?.id || "");
   if (!trackId) throw unavailable("无效的歌曲编号");
   const requested = quality || "high";
-  const verify = !flag("skipVerify");
+  const verify = true;
   const deadline = Date.now() + BUDGET_MS;
 
   // 1. 网易云自身免费直链：最快、音质最好，能用就直接用。

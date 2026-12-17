@@ -271,7 +271,7 @@ export async function search({ query, kind = "tracks", offset = 0 } = {}) {
   if (!q) return { tracks: [], more: false };
 
   let localTracks = [];
-  if (kind === "tracks" && start === 0 && local.enabled() && local.musicDir()) {
+  if (kind === "tracks" && start === 0) {
     const list = local.cachedTracks();
     const needle = q.toLowerCase();
     localTracks = list
@@ -318,7 +318,7 @@ export async function lyrics({ id } = {}) {
 
 // 按歌名+歌手+时长在网络曲目里找本地同款，避免翻唱/伴奏冒充。
 function findLocalMatch(track) {
-  if (!local.enabled() || !local.musicDir() || !track?.name) return null;
+  if (!track?.name) return null;
   const list = local.cachedTracks();
   if (!list.length) return null;
   const wantArtist = (track.artists || []).map((a) => a.name).filter(Boolean).join(" ");

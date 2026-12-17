@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 """本地音乐 HTTP 服务：127.0.0.1 绑定，token 鉴权，支持 Range，防目录穿越。
 
-用法: serve.py <music_dir> <port> <token>
+用法: serve.py <port> <token> --auto | <port> <token> <music_dir> ...
 输出: 启动后 stdout 打印 "READY <port>"，之后保持运行。
+路由: /track/<key>/<rootIndex>/<relpath>?token=...
 """
 import os
 import sys
@@ -12,7 +13,7 @@ import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-MUSIC_DIR = ""
+ROOTS = []
 TOKEN = ""
 
 
@@ -40,14 +41,17 @@ class Handler(BaseHTTPRequestHandler):
         return token == TOKEN
 
     def _resolve(self, raw_path):
-        """把 URL 路径解析为 music dir 内的绝对路径，越界返回 None。"""
+        """把 /track/<key>/<rootIndex>/<relpath> 解析为对应目录内的绝对路径，越界返回 None。"""
         try:
-            rel = unquote(urlparse(raw_path).path).lstrip("/")
-            # 去掉插件用的 /track/<key>/ 前缀，从剩余部分取相对路径。
-            rel = re.sub(r"^track/[^/]+/", "", rel)
-            if not rel:
+            path = unquote(urlparse(raw_path).path).lstrip("/")
+            m = re.match(r"^track/[^/]+/(\d+)/(.+)$", path)
+            if not m:
                 return None
-            root = os.path.realpath(MUSIC_DIR)
+            index = int(m.group(1))
+            rel = m.group(2)
+            if index < 0 or index >= len(ROOTS):
+                return None
+            root = os.path.realpath(ROOTS[index])
             full = os.path.realpath(os.path.join(root, rel))
             if not (full == root or full.startswith(root + os.sep)):
                 return None
@@ -145,16 +149,67 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+def app_support_dirs():
+    """YesPlayMusic 的应用数据目录（发布版在前，dev 版兜底）。"""
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        base = os.path.join(home, "Library", "Application Support")
+    elif sys.platform == "win32":
+        base = os.environ.get("APPDATA") or home
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    return [os.path.join(base, n) for n in ("YesPlayMusic", "YesPlayMusic-dev")]
+
+
+def host_music_folders():
+    """直接复用播放器的本地音乐文件夹配置（prefs.json 的 musicFolders）。"""
+    folders = None
+    for support in app_support_dirs():
+        prefs = os.path.join(support, "prefs.json")
+        if not os.path.isfile(prefs):
+            continue
+        try:
+            import json
+            with open(prefs, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        value = data.get("musicFolders")
+        if isinstance(value, list):
+            folders = [str(x) for x in value if isinstance(x, str) and str(x).strip()]
+            break
+    if folders is None:
+        folders = [os.path.join(os.path.expanduser("~"), "Music"),
+                   os.path.join(os.path.expanduser("~"), "Documents", "Music")]
+    out, seen = [], set()
+    for folder in folders:
+        full = os.path.abspath(os.path.expanduser(folder))
+        if full in seen or not os.path.isdir(full):
+            continue
+        seen.add(full)
+        out.append(full)
+    return out
+
+
 def main():
-    global MUSIC_DIR, TOKEN
+    global ROOTS, TOKEN
     if len(sys.argv) < 4:
-        print("usage: serve.py <music_dir> <port> <token>", file=sys.stderr)
+        print("usage: serve.py <port> <token> --auto | <port> <token> <music_dir> ...", file=sys.stderr)
         sys.exit(1)
-    MUSIC_DIR = os.path.abspath(os.path.expanduser(sys.argv[1]))
-    port = int(sys.argv[2])
-    TOKEN = sys.argv[3]
-    if not os.path.isdir(MUSIC_DIR):
-        print(f"目录不存在: {MUSIC_DIR}", file=sys.stderr)
+    port = int(sys.argv[1])
+    TOKEN = sys.argv[2]
+    args = sys.argv[3:]
+    if args and args[0] == "--auto":
+        ROOTS = host_music_folders()
+    else:
+        for raw in args:
+            full = os.path.abspath(os.path.expanduser(raw))
+            if not os.path.isdir(full):
+                print(f"目录不存在: {full}", file=sys.stderr)
+                sys.exit(1)
+            ROOTS.append(full)
+    if not ROOTS:
+        print("没有可用的音乐目录", file=sys.stderr)
         sys.exit(1)
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)

@@ -327,50 +327,113 @@ def read_tags(path):
     return info
 
 
+def app_support_dirs():
+    """YesPlayMusic 的应用数据目录（发布版在前，dev 版兜底）。"""
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        base = os.path.join(home, "Library", "Application Support")
+        names = ("YesPlayMusic", "YesPlayMusic-dev")
+    elif sys.platform == "win32":
+        base = os.environ.get("APPDATA") or home
+        names = ("YesPlayMusic", "YesPlayMusic-dev")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+        names = ("YesPlayMusic", "YesPlayMusic-dev")
+    return [os.path.join(base, n) for n in names]
+
+
+def host_music_folders():
+    """直接复用播放器的本地音乐文件夹配置（prefs.json 的 musicFolders）。"""
+    folders = None
+    for support in app_support_dirs():
+        prefs = os.path.join(support, "prefs.json")
+        if not os.path.isfile(prefs):
+            continue
+        try:
+            with open(prefs, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        value = data.get("musicFolders")
+        if isinstance(value, list):
+            folders = [str(x) for x in value if isinstance(x, str) and str(x).strip()]
+            break
+    if folders is None:
+        # 播放器从未改过设置时，它自己的默认目录就是这两个里存在的。
+        folders = [os.path.join(os.path.expanduser("~"), "Music"),
+                   os.path.join(os.path.expanduser("~"), "Documents", "Music")]
+    out, seen = [], set()
+    for folder in folders:
+        full = os.path.abspath(os.path.expanduser(folder))
+        if full in seen or not os.path.isdir(full):
+            continue
+        seen.add(full)
+        out.append(full)
+    return out
+
+
+def scan_roots(roots):
+    count = 0
+    seen_paths = set()
+    for root_index, root in enumerate(roots):
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for filename in sorted(filenames):
+                if filename.startswith("."):
+                    continue
+                ext = os.path.splitext(filename)[1].lower()
+                if ext not in AUDIO_EXT:
+                    continue
+                full = os.path.join(dirpath, filename)
+                try:
+                    real = os.path.realpath(full)
+                    if real in seen_paths:
+                        continue
+                    stat = os.stat(full)
+                except Exception:
+                    continue
+                seen_paths.add(real)
+                rel = os.path.relpath(full, root)
+                key = hashlib.md5(full.encode("utf-8")).hexdigest()
+                tags = read_tags(full)
+                fname_title, fname_artists = name_from_filename(filename)
+                title = clean(tags.get("title")) or fname_title
+                artists = split_artists(tags.get("artist")) or fname_artists
+                album = clean(tags.get("album"))
+                duration = int(tags.get("duration_ms") or 0)
+                item = {
+                    "key": key,
+                    "path": full,
+                    "root": root_index,
+                    "rel": rel,
+                    "name": title,
+                    "artists": artists,
+                    "album": album,
+                    "duration": duration,
+                    "size": stat.st_size,
+                    "year": clean(tags.get("year"))[:4],
+                }
+                print(json.dumps(item, ensure_ascii=False), flush=True)
+                count += 1
+    return count
+
+
 def main():
     if len(sys.argv) < 2:
-        print("usage: scan.py <music_dir>", file=sys.stderr)
+        print("usage: scan.py --auto | <music_dir> ...", file=sys.stderr)
         sys.exit(1)
-    root = os.path.abspath(os.path.expanduser(sys.argv[1]))
-    if not os.path.isdir(root):
-        print(json.dumps({"error": "目录不存在: " + root}, ensure_ascii=False))
-        sys.exit(1)
-
-    count = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for filename in sorted(filenames):
-            if filename.startswith("."):
-                continue
-            ext = os.path.splitext(filename)[1].lower()
-            if ext not in AUDIO_EXT:
-                continue
-            full = os.path.join(dirpath, filename)
-            try:
-                stat = os.stat(full)
-            except Exception:
-                continue
-            rel = os.path.relpath(full, root)
-            key = hashlib.md5(rel.encode("utf-8")).hexdigest()
-            tags = read_tags(full)
-            fname_title, fname_artists = name_from_filename(filename)
-            title = clean(tags.get("title")) or fname_title
-            artists = split_artists(tags.get("artist")) or fname_artists
-            album = clean(tags.get("album"))
-            duration = int(tags.get("duration_ms") or 0)
-            item = {
-                "key": key,
-                "path": full,
-                "name": title,
-                "artists": artists,
-                "album": album,
-                "duration": duration,
-                "size": stat.st_size,
-                "year": clean(tags.get("year"))[:4],
-            }
-            print(json.dumps(item, ensure_ascii=False), flush=True)
-            count += 1
-    print(json.dumps({"__done__": True, "count": count, "root": root}, ensure_ascii=False), flush=True)
+    if sys.argv[1] == "--auto":
+        roots = host_music_folders()
+    else:
+        roots = []
+        for raw in sys.argv[1:]:
+            root = os.path.abspath(os.path.expanduser(raw))
+            if not os.path.isdir(root):
+                print(json.dumps({"error": "目录不存在: " + root}, ensure_ascii=False))
+                sys.exit(1)
+            roots.append(root)
+    count = scan_roots(roots)
+    print(json.dumps({"__done__": True, "count": count, "folders": roots}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
