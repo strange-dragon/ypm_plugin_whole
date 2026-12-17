@@ -1,0 +1,73 @@
+{
+  "id": "cenhenghui.unlock",
+  "name": "本地 + 网易云 · 智能换源",
+  "version": "0.2.0",
+  "description": "同一音乐源里播放本地音乐与网易云曲库；会员、版权或变灰歌曲自动从酷我、B站、YouTube Music 匹配可播直链。",
+  "author": "C仔",
+  "minAppVersion": "3.0.0",
+  "main": "index.js",
+  "playback": "stream",
+  "permissions": {
+    "network": [
+      "interfacepc.music.163.com",
+      "interface.music.163.com",
+      "*.music.126.net",
+      "*.kuwo.cn",
+      "*.kugou.com",
+      "api.bilibili.com",
+      "*.bilivideo.com",
+      "*.mcdn.bilivideo.cn",
+      "127.0.0.1"
+    ],
+    "process": ["yt-dlp", "python3"]
+  },
+  "settings": [
+    {
+      "key": "localEnabled",
+      "label": "启用本地音乐",
+      "type": "boolean",
+      "help": "打开后在音乐库、搜索和首页里同时显示本地歌曲"
+    },
+    {
+      "key": "localDir",
+      "label": "本地音乐目录",
+      "type": "text",
+      "help": "填写音乐文件夹的绝对路径，例如 /Users/你的名字/Music。支持子目录。"
+    },
+    {
+      "key": "quality",
+      "label": "优先音质",
+      "type": "select",
+      "default": "",
+      "help": "优先请求该音质，音源不支持时自动降级",
+      "options": [
+        { "value": "", "label": "跟随播放器" },
+        { "value": "standard", "label": "标准 (128k)" },
+        { "value": "high", "label": "高音质 (320k)" },
+        { "value": "lossless", "label": "无损 (可用时)" }
+      ]
+    },
+    {
+      "key": "skipVerify",
+      "label": "跳过播放前校验",
+      "type": "boolean",
+      "help": "默认先探测直链是否真的可播；打开后直接采信音源返回值，可能遇到失效链接"
+    },
+    {
+      "key": "disableKuwo",
+      "label": "停用酷我音源",
+      "type": "boolean"
+    },
+    {
+      "key": "disableBilibili",
+      "label": "停用 B站音源",
+      "type": "boolean"
+    },
+    {
+      "key": "ytmusic",
+      "label": "启用 YouTube Music 音源",
+      "type": "boolean",
+      "help": "需本机已安装 yt-dlp，并在本插件菜单里允许运行本机程序。未安装/未授权时该源自动跳过。"
+    }
+  ]
+}

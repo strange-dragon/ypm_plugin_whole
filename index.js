@@ -1,0 +1,276 @@
+// YesPlayMusic 音源插件：本地音乐 + 网易云 + 多音源自动替换。
+// 一个音乐源里同时提供本地曲库和在线曲库；本地文件走本机 HTTP 服务，在线歌走换源网关。
+import * as netease from "./netease.js";
+import * as local from "./local.js";
+import * as catalog from "./catalog.js";
+import { resolveStream } from "./gateway.js";
+import { trackFromSong } from "./models.js";
+
+// ── 音乐库：本地曲库 ──
+
+export async function library({ kind = "tracks", offset = 0 } = {}) {
+  const list = await local.scan();
+  const start = Math.max(0, Number(offset) || 0);
+
+  if (kind === "albums") {
+    const groups = new Map();
+    for (const row of list) {
+      const name = row.album || "未知专辑";
+      const item = groups.get(name) || {
+        id: `local-album:${name}`,
+        name,
+        artists: row.artists?.slice(0, 1).map((n) => ({ id: "", name: n })) || [],
+        imageUrl: "",
+        trackCount: 0,
+      };
+      item.trackCount += 1;
+      groups.set(name, item);
+    }
+    const albums = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
+    return { albums: albums.slice(start, start + 100), more: start + 100 < albums.length };
+  }
+
+  if (kind === "artists") {
+    const groups = new Map();
+    for (const row of list) {
+      for (const name of row.artists || []) {
+        const item = groups.get(name) || { id: `local-artist:${name}`, name, imageUrl: "" };
+        groups.set(name, item);
+      }
+    }
+    const artists = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
+    return { artists: artists.slice(start, start + 100), more: start + 100 < artists.length };
+  }
+
+  const tracks = list.map(local.toTrack);
+  return { tracks: tracks.slice(start, start + 200), more: start + 200 < tracks.length };
+}
+
+// ── 首页：每日推荐 / 新歌速递 / 排行榜 / 歌单 ──
+
+export async function home() {
+  const [daily, news, top, lists] = await Promise.all([
+    catalog.dailySongs(),
+    catalog.newSongs(12),
+    catalog.charts(6),
+    catalog.playlists(12),
+  ]);
+  const sections = [];
+  if (daily.length) {
+    sections.push({ title: "每日推荐", subtitle: "每天更新", style: "songs", tracks: daily.slice(0, 12) });
+  }
+  if (news.length) {
+    sections.push({ title: "新歌速递", style: "songs", tracks: news });
+  }
+  if (top.length) {
+    sections.push({ title: "排行榜", style: "charts", playlists: top });
+  }
+  if (lists.length) {
+    sections.push({ title: "歌单", style: "shelf", playlists: lists });
+  }
+  return { sections };
+}
+
+// ── 发现页：歌单广场 / 心情 / 语言 / 类型 ──
+
+const BROWSE_TABS = [
+  { title: "歌单广场", page: "square" },
+  { title: "心情", page: "mood" },
+  { title: "语言", page: "lang" },
+  { title: "类型", page: "genre" },
+];
+
+function activeTab(page) {
+  const p = String(page || "");
+  if (p.startsWith("mood")) return "mood";
+  if (p.startsWith("lang")) return "lang";
+  if (p.startsWith("genre")) return "genre";
+  return "square";
+}
+
+export async function browse({ page } = {}) {
+  const active = activeTab(page);
+  const tabs = BROWSE_TABS.map((tab) => ({ ...tab, selected: tab.page === active }));
+
+  if (active === "square") {
+    const { playlists } = await catalog.playlistByCategory("全部", { limit: 30 });
+    return {
+      sections: [{ title: "歌单广场", subtitle: "热门歌单", style: "shelf", playlists }],
+      tabs,
+    };
+  }
+
+  const def = catalog.CATEGORIES[active];
+  const sub = String(page).split(":")[1];
+  const current = def.items.includes(sub) ? sub : def.default;
+  const { playlists } = await catalog.playlistByCategory(current, { limit: 30 });
+  const filters = [[
+    ...def.items.map((item) => ({ title: item, page: `${active}:${item}`, selected: item === current })),
+  ]];
+  return {
+    sections: [{ title: current, style: "shelf", playlists }],
+    tabs,
+    filters,
+  };
+}
+
+// ── 详情页 ──
+
+export async function playlist({ id } = {}) {
+  const detail = await catalog.playlistDetail(id);
+  if (!detail) throw Object.assign(new Error("歌单不存在"), { code: "unavailable" });
+  return detail;
+}
+
+export async function album({ id } = {}) {
+  // 本地专辑：id 形如 local-album:<名字>
+  const prefix = "local-album:";
+  if (String(id || "").startsWith(prefix)) {
+    const name = String(id).slice(prefix.length);
+    const list = await local.scan();
+    const tracks = list.filter((row) => (row.album || "未知专辑") === name).map(local.toTrack);
+    return {
+      album: { id: String(id), name, trackCount: tracks.length },
+      tracks,
+    };
+  }
+  try {
+    const data = await netease.api("/api/v1/album/detail", { id: String(id) });
+    const raw = data.album || {};
+    return {
+      album: {
+        id: String(raw.id || id),
+        name: String(raw.name || ""),
+        imageUrl: String(raw.picUrl || ""),
+        trackCount: Number(raw.size || raw.trackCount || 0),
+      },
+      tracks: (raw.songs || []).map(trackFromSong).filter(Boolean),
+    };
+  } catch (error) {
+    console.warn(`[unlock] album ${id}: ${error?.message || error}`);
+    return {
+      album: { id: String(id), name: "", trackCount: 0 },
+      tracks: [],
+    };
+  }
+}
+
+// ── 搜索：本地匹配 + 网络结果合并 ──
+
+export async function search({ query, kind = "tracks", offset = 0 } = {}) {
+  const q = String(query || "").trim();
+  const start = Math.max(0, Number(offset) || 0);
+  if (!q) return { tracks: [], more: false };
+
+  let localTracks = [];
+  if (kind === "tracks" && start === 0 && local.enabled() && local.musicDir()) {
+    const list = local.cachedTracks();
+    const needle = q.toLowerCase();
+    localTracks = list
+      .filter((row) => [row.name, row.album, ...(row.artists || [])].join(" ").toLowerCase().includes(needle))
+      .slice(0, 20)
+      .map(local.toTrack);
+  }
+
+  const remote = await netease.search({ query: q, kind, offset: start });
+  if (kind !== "tracks") return remote;
+
+  return {
+    tracks: [...localTracks, ...(remote.tracks || [])],
+    more: Boolean(remote.more),
+  };
+}
+
+export async function suggest({ query } = {}) {
+  const q = String(query || "").trim();
+  if (!q) return [];
+  const out = [];
+  for (const row of local.cachedTracks()) {
+    const name = String(row.name || "");
+    if (name.toLowerCase().includes(q.toLowerCase()) && !out.includes(name)) out.push(name);
+    if (out.length >= 4) break;
+  }
+  try {
+    const data = await netease.api("/api/search/suggest/keyword", { s: q });
+    for (const row of data?.result?.allMatch || []) {
+      const word = String(row.keyword || "");
+      if (word && !out.includes(word)) out.push(word);
+      if (out.length >= 8) break;
+    }
+  } catch (_) {}
+  return out;
+}
+
+export async function lyrics({ id } = {}) {
+  if (local.isLocalId(id)) return { lrc: "" };
+  return netease.lyrics(id);
+}
+
+// ── 播放：本地优先，本地没有或失败才走网络换源 ──
+
+// 按歌名+歌手+时长在网络曲目里找本地同款，避免翻唱/伴奏冒充。
+function findLocalMatch(track) {
+  if (!local.enabled() || !local.musicDir() || !track?.name) return null;
+  const list = local.cachedTracks();
+  if (!list.length) return null;
+  const wantArtist = (track.artists || []).map((a) => a.name).filter(Boolean).join(" ");
+  return local.pickLocalMatch(list, track.name, wantArtist, Number(track.duration) || 0);
+}
+
+export async function stream({ id, quality = "high" } = {}) {
+  // 明确的本地曲目：直接播本地。
+  if (local.isLocalId(id)) {
+    try {
+      return await local.streamOf(id, quality);
+    } catch (error) {
+      console.warn(`[unlock] local stream failed: ${error?.message || error}`);
+      // 本地播放失败（文件 moved / 服务未起），继续走网络兜底。
+      if (String(id).startsWith("local:")) {
+        // 本地 id 没有对应网络 id，无法换源；只能抛错。
+        throw error;
+      }
+    }
+  }
+
+  // 网络曲目：先补元数据，再看本地有没有同款。
+  const songId = netease.numericId(id);
+  let track = null;
+  try {
+    const song = await netease.songById(songId);
+    track = song ? trackFromSong(song) : null;
+  } catch (error) {
+    console.warn(`[unlock] song detail failed for ${songId}: ${error?.message || error}`);
+  }
+  if (!track) track = { id: songId, name: "", artists: [], album: {}, duration: 0 };
+
+  const match = findLocalMatch(track);
+  if (match) {
+    try {
+      const stream = await local.streamOf(`local:${match.key}`, quality);
+      console.info(`[unlock] ${songId} -> local ${match.name}`);
+      return stream;
+    } catch (error) {
+      console.warn(`[unlock] local match playback failed, fallback to network: ${error?.message || error}`);
+    }
+  }
+
+  return resolveStream({ track, quality });
+}
+
+// ── 右键菜单 ──
+
+export function trackMenu({ track } = {}) {
+  const items = [];
+  if (track?.id) items.push({ id: "copyId", title: "复制歌曲 ID" });
+  if (local.isLocalId(track?.id)) items.push({ id: "rescan", title: "重新扫描本地曲库" });
+  return items;
+}
+
+export async function menuAction({ id, track } = {}) {
+  if (id === "copyId" && track?.id) return { copy: String(track.id) };
+  if (id === "rescan") {
+    await local.scan({ force: true });
+    return { toast: "本地曲库已重新扫描" };
+  }
+  return {};
+}

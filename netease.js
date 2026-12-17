@@ -1,0 +1,163 @@
+// 网易云匿名目录层：eapi 加密参数，不登录、不保存 Cookie。
+// 复用 ypm-plugin-switch 验证过的 eapi 客户端写法，只保留搜索/详情/歌词/播放地址。
+import { t } from "./i18n.js";
+import { trackFromSong } from "./models.js";
+
+const ORIGIN = "https://interfacepc.music.163.com";
+const KEY = "e82ckenh8dichen8";
+const SEP = "-36cd479b6b5-";
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36";
+
+export function fail(code, message, retryable = false) {
+  throw Object.assign(new Error(t(message)), { code, retryable });
+}
+
+export function numericId(value) {
+  const text = String(value ?? "");
+  if (!/^\d+$/.test(text)) fail("unavailable", "无效的歌曲编号");
+  return text;
+}
+
+let cachedDeviceId = null;
+function deviceId() {
+  if (cachedDeviceId) return cachedDeviceId;
+  cachedDeviceId = host.storage.get("deviceId");
+  if (!cachedDeviceId) {
+    cachedDeviceId = host.crypto.md5(`${Date.now()}:${Math.random()}`);
+    host.storage.set("deviceId", cachedDeviceId);
+  }
+  return String(cachedDeviceId);
+}
+
+// eapi：签名 + AES-128-ECB，全部由宿主 host.crypto 提供。
+export async function api(path, data = {}, { timeout = 15000 } = {}) {
+  if (!/^\/api\/[A-Za-z0-9/_-]+$/.test(path)) fail("failed", "无效的接口路径");
+  const header = {
+    os: "pc",
+    appver: "3.1.11",
+    deviceId: deviceId(),
+    versioncode: "140",
+    osver: "Microsoft-Windows-10-Professional-build-19045-64bit",
+    channel: "netease",
+    resolution: "1920x1080",
+    __csrf: "",
+    requestId: `${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+  };
+  const json = JSON.stringify({ ...data, header });
+  const digest = host.crypto.md5(`nobody${path}use${json}md5forencrypt`);
+  const params = host.crypto.aesEcbEncrypt(KEY, `${path}${SEP}${json}${SEP}${digest}`);
+
+  let response;
+  try {
+    response = await fetch(ORIGIN + path.replace(/^\/api\//, "/eapi/"), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Referer: "https://music.163.com/",
+        "User-Agent": UA,
+      },
+      body: new URLSearchParams({ params }).toString(),
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch (_) {
+    fail("failed", "无法连接网易云音乐，请检查网络或稍后重试", true);
+  }
+
+  const status = Number(response.status);
+  if (status === 401) fail("unavailable", "网易云接口要求登录，本插件不支持登录");
+  if (status < 200 || status >= 300) {
+    fail("failed", t("网易云服务暂时不可用（HTTP {status}），请稍后重试", { status }), status === 429 || status >= 500);
+  }
+  let result;
+  try {
+    result = await response.json();
+  } catch (_) {
+    fail("failed", "网易云返回了无法识别的响应，请稍后重试", true);
+  }
+  const code = Number(result.code ?? 200);
+  if (code !== 200) {
+    if ([301, 302, 401].includes(code)) fail("unavailable", "网易云接口要求登录或已限制访问");
+    if (code === -462 || code === 405) fail("failed", "网易云要求安全验证，请稍后重试");
+    fail("failed", t("网易云请求失败（{code}）：{message}", {
+      code,
+      message: String(result.message || result.msg || "请稍后重试").slice(0, 160),
+    }));
+  }
+  return result;
+}
+
+// 搜索：kind = tracks / albums / artists / playlists，type 对应网易云搜索类型。
+const SEARCH_TYPE = { tracks: 1, albums: 10, artists: 100, playlists: 1000 };
+
+export async function search({ query, kind = "tracks", offset = 0, limit = 30 } = {}) {
+  const keyword = String(query || "").trim();
+  if (!keyword) return { tracks: [], more: false };
+  const type = SEARCH_TYPE[kind] || 1;
+  const data = await api("/api/cloudsearch/pc", {
+    s: keyword,
+    type,
+    offset: Math.max(0, Number(offset) || 0),
+    limit: Math.min(60, Math.max(1, Number(limit) || 30)),
+    total: true,
+  });
+  const result = data.result || {};
+  if (kind === "tracks") {
+    const list = result.songs || [];
+    return {
+      tracks: list.map(trackFromSong).filter(Boolean),
+      more: Boolean(result.hasMore) || list.length >= 30,
+    };
+  }
+  return { [kind]: [], more: false };
+}
+
+// 歌曲详情：批量取 song，用于 stream 时补全歌名/歌手/时长。
+export async function songsByIds(ids) {
+  const list = (ids || []).map((id) => ({ id: numericId(id) }));
+  if (!list.length) return [];
+  const data = await api("/api/v3/song/detail", { c: JSON.stringify(list) });
+  return Array.isArray(data.songs) ? data.songs.filter(Boolean) : [];
+}
+
+export async function songById(id) {
+  const songs = await songsByIds([id]);
+  return songs[0] || null;
+}
+
+// 歌词：匿名接口，返回 LRC 与翻译。
+export async function lyrics(id) {
+  const songId = numericId(id);
+  const data = await api("/api/song/lyric", { id: songId, lv: 1, kv: 1, tv: 1 });
+  return {
+    lrc: String(data.lrc?.lyric || ""),
+    translation: String(data.tlyric?.lyric || ""),
+  };
+}
+
+// 播放地址：优先用网易云自身免费直链。
+// 返回 { url, blocked } —— blocked 表示 VIP/版权/试听，应交给音源网关。
+export async function songUrl(id, quality = "high") {
+  const songId = numericId(id);
+  const br = quality === "lossless" ? 999000 : quality === "standard" ? 128000 : 320000;
+  let data;
+  try {
+    data = await api("/api/song/enhance/player/url", { ids: `[${songId}]`, br, withAlias: "false" }, { timeout: 12000 });
+  } catch (_) {
+    return { url: "", blocked: true };
+  }
+  const item = (data.data || [])[0] || {};
+  const url = String(item.url || "");
+  const blocked = !url
+    || Number(item.code || 0) !== 200
+    // freeTrialInfo 存在 = 试听片段，不能当完整曲目播。
+    || Boolean(item.freeTrialInfo)
+    // fee=1 会员 / fee=2 数字专辑 / fee=4 付费，且没有有效 url。
+    || [1, 2, 4].includes(Number(item.fee || 0)) && !url;
+  return {
+    url: blocked ? "" : url,
+    blocked,
+    type: /\.(flac|m4a|ogg|mp3)/i.exec(url)?.[1]?.toLowerCase() || "mp3",
+    bitRate: Number(item.br) || 0,
+    size: Number(item.size) || 0,
+  };
+}
