@@ -1,9 +1,9 @@
 {
-  "id": "cenhenghui.unlock",
+  "id": "purewhite.unlock",
   "name": "本地 + 网易云 · 智能换源",
-  "version": "0.2.0",
-  "description": "同一音乐源里播放本地音乐与网易云曲库；会员、版权或变灰歌曲自动从酷我、B站、YouTube Music 匹配可播直链。",
-  "author": "C仔",
+  "version": "0.3.0",
+  "description": "同一音乐源里播放本地音乐与网易云曲库；支持网易云扫码登录；会员、版权或变灰歌曲自动从酷我、B站、YouTube Music 匹配可播直链。",
+  "author": "purewhite",
   "minAppVersion": "3.0.0",
   "main": "index.js",
   "playback": "stream",
@@ -17,9 +17,13 @@
       "api.bilibili.com",
       "*.bilivideo.com",
       "*.mcdn.bilivideo.cn",
-      "127.0.0.1"
+      "127.0.0.1",
+      "music.163.com"
     ],
-    "process": ["yt-dlp", "python3"]
+    "process": [
+      "yt-dlp",
+      "python3"
+    ]
   },
   "settings": [
     {
@@ -41,10 +45,22 @@
       "default": "",
       "help": "优先请求该音质，音源不支持时自动降级",
       "options": [
-        { "value": "", "label": "跟随播放器" },
-        { "value": "standard", "label": "标准 (128k)" },
-        { "value": "high", "label": "高音质 (320k)" },
-        { "value": "lossless", "label": "无损 (可用时)" }
+        {
+          "value": "",
+          "label": "跟随播放器"
+        },
+        {
+          "value": "standard",
+          "label": "标准 (128k)"
+        },
+        {
+          "value": "high",
+          "label": "高音质 (320k)"
+        },
+        {
+          "value": "lossless",
+          "label": "无损 (可用时)"
+        }
       ]
     },
     {

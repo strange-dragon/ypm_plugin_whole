@@ -1,6 +1,5 @@
-// 酷我移动端 convert_url2 的查询串加密：自定义 S-box 3DES + 自写 base64。
-// 移植自 TIMER-err/qplayer-netease-plugin 与 TIMER-err/qplayer-qqmusic-plugin 的
-// src/unblock.js（MIT），仅把 Node 的 unescape 换成 TextEncoder，改成 ES 模块导出。
+// 酷我移动端 convert_url2 的查询串加密：自定义 S-box 3DES + base64，
+// 纯 JS 实现，只依赖 TextEncoder，ES 模块导出。
 var ARR_E = [
   31, 0, 1, 2, 3, 4, -1, -1, 3, 4, 5, 6, 7, 8, -1, -1,
   7, 8, 9, 10, 11, 12, -1, -1, 11, 12, 13, 14, 15, 16, -1, -1,

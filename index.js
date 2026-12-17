@@ -3,14 +3,59 @@
 import * as netease from "./netease.js";
 import * as local from "./local.js";
 import * as catalog from "./catalog.js";
+import * as auth from "./auth.js";
 import { resolveStream } from "./gateway.js";
-import { trackFromSong } from "./models.js";
+import { trackFromSong, playlistFromData } from "./models.js";
 
-// ── 音乐库：本地曲库 ──
+// ── 账号：网易云扫码登录 ──
+
+export async function account() {
+  return auth.account();
+}
+
+export async function signIn() {
+  return auth.signIn();
+}
+
+export async function signOut() {
+  return auth.signOut();
+}
+
+export async function profile() {
+  return auth.profile();
+}
+
+// ── 音乐库：本地曲库 + 网易云红心歌曲 / 歌单 ──
+
+const PAGE = 200;
+const NET_TTL = 5 * 60 * 1000;
+let netCache = { at: 0, uid: "", playlists: [], likedIds: [] };
+
+async function netLibrary() {
+  const acc = auth.account();
+  if (!acc) return { uid: "", playlists: [], likedIds: [] };
+  const now = Date.now();
+  if (netCache.uid === acc.id && now - netCache.at < NET_TTL) return netCache;
+  let ok = false;
+  const [rows, ids] = await Promise.all([
+    netease.userPlaylists(acc.id).then((v) => { ok = true; return v; }).catch(() => []),
+    netease.likedIds(acc.id).then((v) => { ok = true; return v; }).catch(() => []),
+  ]);
+  const playlists = rows.map(playlistFromData).filter(Boolean);
+  const next = { at: ok ? now : 0, uid: acc.id, playlists, likedIds: ids };
+  netCache = next;
+  return next;
+}
 
 export async function library({ kind = "tracks", offset = 0 } = {}) {
   const list = await local.scan();
   const start = Math.max(0, Number(offset) || 0);
+  const net = await netLibrary();
+
+  if (kind === "playlists") {
+    const playlists = net.playlists.slice(start, start + 100);
+    return { playlists, more: start + 100 < net.playlists.length };
+  }
 
   if (kind === "albums") {
     const groups = new Map();
@@ -42,8 +87,28 @@ export async function library({ kind = "tracks", offset = 0 } = {}) {
     return { artists: artists.slice(start, start + 100), more: start + 100 < artists.length };
   }
 
-  const tracks = list.map(local.toTrack);
-  return { tracks: tracks.slice(start, start + 200), more: start + 200 < tracks.length };
+  // 歌曲：本地曲目在前，网易云红心歌曲在后。
+  const localTracks = list.map(local.toTrack);
+  const total = localTracks.length + net.likedIds.length;
+  const tracks = [];
+  if (start < localTracks.length) {
+    tracks.push(...localTracks.slice(start, start + PAGE));
+  }
+  const need = PAGE - tracks.length;
+  if (need > 0 && net.likedIds.length) {
+    const likedStart = Math.max(0, start - localTracks.length);
+    const ids = net.likedIds.slice(likedStart, likedStart + need);
+    if (ids.length) {
+      const songs = await netease.songsByIds(ids).catch(() => []);
+      const order = new Map(ids.map((id, i) => [String(id), i]));
+      const liked = songs
+        .map(trackFromSong)
+        .filter(Boolean)
+        .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+      tracks.push(...liked);
+    }
+  }
+  return { tracks, more: start + tracks.length < total };
 }
 
 // ── 首页：每日推荐 / 新歌速递 / 排行榜 / 歌单 ──

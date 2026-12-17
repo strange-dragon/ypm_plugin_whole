@@ -1,5 +1,5 @@
-// 网易云匿名目录层：eapi 加密参数，不登录、不保存 Cookie。
-// 复用 ypm-plugin-switch 验证过的 eapi 客户端写法，只保留搜索/详情/歌词/播放地址。
+// 网易云 eapi 客户端：eapi 加密参数。未登录走匿名，登录后自动带扫码登录保存的 Cookie。
+// eapi 客户端写法：搜索/详情/歌词/播放地址。
 import { t } from "./i18n.js";
 import { trackFromSong } from "./models.js";
 
@@ -32,6 +32,8 @@ function deviceId() {
 // eapi：签名 + AES-128-ECB，全部由宿主 host.crypto 提供。
 export async function api(path, data = {}, { timeout = 15000 } = {}) {
   if (!/^\/api\/[A-Za-z0-9/_-]+$/.test(path)) fail("failed", "无效的接口路径");
+  const cookie = String(host.storage.get("neteaseCookie") || "");
+  const csrf = /(?:^|;\s*)__csrf=([^;]+)/.exec(cookie)?.[1] || "";
   const header = {
     os: "pc",
     appver: "3.1.11",
@@ -40,7 +42,7 @@ export async function api(path, data = {}, { timeout = 15000 } = {}) {
     osver: "Microsoft-Windows-10-Professional-build-19045-64bit",
     channel: "netease",
     resolution: "1920x1080",
-    __csrf: "",
+    __csrf: csrf,
     requestId: `${Date.now()}_${Math.floor(Math.random() * 10000)}`,
   };
   const json = JSON.stringify({ ...data, header });
@@ -55,6 +57,7 @@ export async function api(path, data = {}, { timeout = 15000 } = {}) {
         "Content-Type": "application/x-www-form-urlencoded",
         Referer: "https://music.163.com/",
         "User-Agent": UA,
+        ...(cookie ? { Cookie: cookie } : {}),
       },
       body: new URLSearchParams({ params }).toString(),
       signal: AbortSignal.timeout(timeout),
@@ -64,7 +67,7 @@ export async function api(path, data = {}, { timeout = 15000 } = {}) {
   }
 
   const status = Number(response.status);
-  if (status === 401) fail("unavailable", "网易云接口要求登录，本插件不支持登录");
+  if (status === 401) fail("unavailable", "网易云接口要求登录，请先在插件里扫码登录");
   if (status < 200 || status >= 300) {
     fail("failed", t("网易云服务暂时不可用（HTTP {status}），请稍后重试", { status }), status === 429 || status >= 500);
   }
@@ -160,4 +163,22 @@ export async function songUrl(id, quality = "high") {
     bitRate: Number(item.br) || 0,
     size: Number(item.size) || 0,
   };
+}
+
+// 登录后：用户歌单（创建 + 收藏，含「我喜欢的音乐」）。
+export async function userPlaylists(uid, { limit = 1000, offset = 0 } = {}) {
+  const data = await api("/api/user/playlist", {
+    uid: numericId(uid),
+    limit,
+    offset,
+    includeVideo: true,
+  });
+  return Array.isArray(data.playlist) ? data.playlist : [];
+}
+
+// 登录后：红心歌曲 ID 列表。
+export async function likedIds(uid) {
+  const data = await api("/api/song/like/get", { uid: numericId(uid) });
+  const list = data.ids || data.data?.ids || [];
+  return Array.isArray(list) ? list.map(String) : [];
 }

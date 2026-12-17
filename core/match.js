@@ -1,4 +1,4 @@
-// 关键词搜索结果的匹配规则，移植自 qplayer-qqmusic-plugin/src/unblock.js。
+// 关键词搜索结果的匹配规则：名称归一、版本限定、歌手重合与时长差。
 // 目标：宁可返回 null，也不能把伴奏、DJ 版、翻唱、同名不同歌手当成原曲。
 
 export function text(value) {

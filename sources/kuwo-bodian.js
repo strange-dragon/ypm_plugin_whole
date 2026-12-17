@@ -1,5 +1,4 @@
 // 酷我波点（bd-api）取址：先 watch 广告拿权益（失败也继续），再按 md5 签名请求 audioUrl。
-// 链路移植自参考插件的 src/unblock.js，仅把 qplayer.call 换成宿主 fetch 与 host.crypto.md5。
 import { budget, getJson } from "./http.js";
 import { findKuwoTrack, ridOf } from "./kuwo-search.js";
 import { looksLikePreview, secondsOf } from "./preview.js";
@@ -42,7 +41,7 @@ async function watchAd(ctx) {
       signal: AbortSignal.timeout(budget(ctx, 5000)),
     });
   } catch (_) {
-    // 广告权益接口失败不影响取址，参考实现同样忽略。
+    // 广告权益接口失败不影响取址，忽略即可。
   }
 }
 
