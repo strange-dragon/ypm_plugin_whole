@@ -111,39 +111,69 @@ export async function library({ kind = "tracks", offset = 0 } = {}) {
   return { tracks, more: start + tracks.length < total };
 }
 
-// ── 首页：每日推荐 / 新歌速递 / 排行榜 / 歌单 ──
+// ── 首页：每日推荐(大卡) + 红心歌曲(大卡) / 新歌速递 / 排行榜 / 推荐歌单 ──
 
 export async function home() {
-  const [daily, news, top, lists] = await Promise.all([
+  const [daily, news, top, lists, net] = await Promise.all([
     catalog.dailySongs(),
     catalog.newSongs(12),
-    catalog.charts(6),
-    catalog.playlists(12),
+    catalog.charts(4),
+    catalog.playlists(18),
+    netLibrary(),
   ]);
+
+  // 红心歌曲（登录后）：取前 12 首放进第二张大卡。
+  let liked = [];
+  if (net.likedIds.length) {
+    const ids = net.likedIds.slice(0, 12);
+    const songs = await netease.songsByIds(ids).catch(() => []);
+    const order = new Map(ids.map((id, i) => [String(id), i]));
+    liked = songs
+      .map(trackFromSong)
+      .filter(Boolean)
+      .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+  }
+
   const sections = [];
+  const heroes = [];
   if (daily.length) {
-    sections.push({ title: "每日推荐", subtitle: "每天更新", style: "songs", tracks: daily.slice(0, 12) });
+    heroes.push({ title: "每日推荐", subtitle: "根据你的口味，今天 12 首", tracks: daily.slice(0, 12) });
   }
-  if (news.length) {
-    sections.push({ title: "新歌速递", style: "songs", tracks: news });
+  if (liked.length) {
+    heroes.push({ title: "红心歌曲", subtitle: `我喜欢的音乐 · 共 ${net.likedIds.length} 首`, tracks: liked });
+  } else if (news.length) {
+    heroes.push({ title: "新歌速递", subtitle: "最近上架的新歌", tracks: news });
   }
+
+  if (heroes.length >= 2) {
+    sections.push({ style: "modes", modes: heroes });
+    // 第二张卡已被红心歌曲占用时，新歌速递仍以 3×4 网格显示在下方。
+    if (liked.length && news.length) {
+      sections.push({ title: "新歌速递", subtitle: "最近上架", style: "songs", tracks: news });
+    }
+  } else {
+    if (daily.length) sections.push({ title: "每日推荐", subtitle: "每天更新", style: "songs", tracks: daily.slice(0, 12) });
+    if (news.length) sections.push({ title: "新歌速递", subtitle: "最近上架", style: "songs", tracks: news });
+  }
+
   if (top.length) {
-    sections.push({ title: "排行榜", style: "charts", playlists: top });
+    sections.push({ title: "排行榜", subtitle: "实时热门", style: "charts", playlists: top });
   }
   if (lists.length) {
-    sections.push({ title: "歌单", style: "shelf", playlists: lists });
+    sections.push({ title: "推荐歌单", subtitle: "按口味精选", style: "grid", playlists: lists });
   }
   return { sections };
 }
 
-// ── 发现页：歌单广场 / 心情 / 语言 / 类型 ──
+// ── 发现页：精选 / 心情 / 语言 / 曲风（两字统一 tab） ──
 
 const BROWSE_TABS = [
-  { title: "歌单广场", page: "square" },
+  { title: "精选", page: "square" },
   { title: "心情", page: "mood" },
   { title: "语言", page: "lang" },
-  { title: "类型", page: "genre" },
+  { title: "曲风", page: "genre" },
 ];
+const MORE_AT = 6; // 子分类超过这个数就收进「更多」分组面板
 
 function activeTab(page) {
   const p = String(page || "");
@@ -160,7 +190,7 @@ export async function browse({ page } = {}) {
   if (active === "square") {
     const { playlists } = await catalog.playlistByCategory("全部", { limit: 30 });
     return {
-      sections: [{ title: "歌单广场", subtitle: "热门歌单", style: "shelf", playlists }],
+      sections: [{ title: "精选歌单", subtitle: "热门精选", style: "grid", playlists }],
       tabs,
     };
   }
@@ -169,11 +199,24 @@ export async function browse({ page } = {}) {
   const sub = String(page).split(":")[1];
   const current = def.items.includes(sub) ? sub : def.default;
   const { playlists } = await catalog.playlistByCategory(current, { limit: 30 });
-  const filters = [[
-    ...def.items.map((item) => ({ title: item, page: `${active}:${item}`, selected: item === current })),
-  ]];
+
+  const chip = (item) => ({ title: item, page: `${active}:${item}`, selected: item === current });
+  let filters;
+  if (def.items.length > MORE_AT) {
+    // 常用几个平铺；当前选中项始终留在外面；其余收进「更多」面板。
+    const head = def.items.slice(0, 4);
+    if (!head.includes(current)) head.push(current);
+    const more = def.items.map(chip);
+    filters = [[
+      ...head.map(chip),
+      { title: `更多${def.title}`, groups: [{ title: `全部${def.title}`, options: more }] },
+    ]];
+  } else {
+    filters = [def.items.map(chip)];
+  }
+
   return {
-    sections: [{ title: current, style: "shelf", playlists }],
+    sections: [{ title: `${def.title} · ${current}`, subtitle: "精选歌单", style: "grid", playlists }],
     tabs,
     filters,
   };
