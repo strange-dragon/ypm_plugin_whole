@@ -137,31 +137,43 @@ export default {
       const cid = view?.data?.cid;
       if (!cid) continue;
 
-      // playurl：dash 里取纯音频流（audio 优先，其次 flac/hires 音频）。
+      // playurl：fnval=4048 打开全部音视频能力（DASH/HDR/4K/杜比/8K 等），
+      // dash.audio 是普通音轨（最高 30280 约 192K），dash.flac.audio / dash.dolby.audio 是
+      // Hi-Res 无损与杜比音轨，有则优先按带宽取最高。
       const play = await getJson(
-        `${PLAYURL}?bvid=${encodeURIComponent(hit.bvid)}&cid=${cid}&qn=0&fnval=80&fnver=0&fourk=0`,
+        `${PLAYURL}?bvid=${encodeURIComponent(hit.bvid)}&cid=${cid}&qn=0&fnval=4048&fnver=0&fourk=0`,
         { headers: authHeaders, timeout: budget(ctx, 9000), deadline: ctx.deadline },
       );
       const dash = play?.data?.dash;
       // B 站给的 baseUrl 常是 PCDN 节点（不在插件域名白名单里，探测和播放都会被拦），
       // 优先挑白名单内的 *.bilivideo.com / *.mcdn.bilivideo.cn 线路（通常在 backupUrl 里）。
+      const audios = [
+        ...(Array.isArray(dash?.audio) ? dash.audio : []),
+        ...(dash?.flac?.audio ? [].concat(dash.flac.audio) : []),
+        ...(dash?.dolby?.audio ? [].concat(dash.dolby.audio) : []),
+      ];
       const streams = [];
-      for (const audio of dash?.audio || []) {
+      for (const audio of audios) {
+        if (!audio) continue;
+        const mime = String(audio.mimeType || audio.mime_type || "").toLowerCase();
+        const codecs = String(audio.codecs || "").toLowerCase();
         const urls = [audio.baseUrl || audio.base_url, ...(audio.backupUrl || audio.backup_url || [])];
         for (const u of urls) {
           const url = String(u || "").replace(/^http:\/\//i, "https://");
-          if (/^https:\/\//i.test(url)) streams.push({ url, bandwidth: Number(audio.bandwidth) || 0 });
+          if (/^https:\/\//i.test(url)) streams.push({ url, bandwidth: Number(audio.bandwidth) || 0, mime, codecs });
         }
       }
       streams.sort((a, b) => b.bandwidth - a.bandwidth);
       const picked = streams.find((item) => hostAllowed(item.url)) || streams[0] || null;
       const url = picked?.url || String(play?.data?.durl?.[0]?.url || "");
       if (!/^https?:\/\//i.test(url)) continue;
+      const flacLike = /flac/i.test(picked?.mime || "") || /flac/i.test(picked?.codecs || "");
+      const type = flacLike ? "flac" : "m4a";
 
-      console.info(`[unlock] bilibili hit ${hit.bvid}: ${stripHtml(hit.title)}`);
+      console.info(`[unlock] bilibili hit ${hit.bvid}: ${stripHtml(hit.title)} (${type} ${Math.round((picked?.bandwidth || 0) / 1000)}kbps)`);
       return {
         url,
-        type: "m4a",
+        type,
         bitRate: picked?.bandwidth || 0,
         headers: { Referer: "https://www.bilibili.com/" },
       };

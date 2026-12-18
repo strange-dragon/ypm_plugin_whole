@@ -27,6 +27,33 @@ function judge(response, via) {
   return { ok: true, status, type, length, ...(length ? {} : { weak: true }) };
 }
 
+// 有些 CDN（如 QQ 音乐）把音频的 Content-Type 写成 application/x-www-form-urlencoded，
+// 但内容确实是音频。这种情况再读前 8 个字节里的文件头（fLaC / ID3 / MPEG / OggS / ftyp / RIFF）确认。
+const REJECT_TYPE = /(text\/html|application\/json|text\/xml|application\/xml)/i;
+
+async function looksLikeAudio(url, headers, timeout) {
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: { ...(headers || {}), Range: "bytes=0-7" },
+      redirect: "follow",
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (response.status !== 200 && response.status !== 206) return false;
+    const buffer = new Uint8Array(await response.arrayBuffer());
+    if (buffer.length < 2) return false;
+    if (buffer[0] === 0x66 && buffer[1] === 0x4c && buffer[2] === 0x61 && buffer[3] === 0x43) return true; // fLaC
+    if (buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33) return true; // ID3
+    if (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0) return true; // MPEG 帧同步
+    if (buffer[0] === 0x4f && buffer[1] === 0x67 && buffer[2] === 0x67 && buffer[3] === 0x53) return true; // OggS
+    if (buffer.length >= 8 && buffer[4] === 0x66 && buffer[5] === 0x74 && buffer[6] === 0x79 && buffer[7] === 0x70) return true; // ftyp
+    if (buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46) return true; // RIFF
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
 export async function probe(rawUrl, { timeout = 6000, headers } = {}) {
   const url = normalizeUrl(rawUrl);
   if (!url) return { ok: false, reason: "invalid-url", ms: 0 };
@@ -55,6 +82,16 @@ export async function probe(rawUrl, { timeout = 6000, headers } = {}) {
     } catch (_) {
       verdict = { ok: false, reason: "range-error" };
     }
+  }
+  // Content-Type 不是音频但也不是 HTML/JSON/XML 错误页时，用文件头再确认一次。
+  if (
+    !verdict.ok
+    && verdict.reason === "not-audio"
+    && (verdict.status === 200 || verdict.status === 206)
+    && !REJECT_TYPE.test(String(verdict.type || ""))
+    && (await looksLikeAudio(url, headers, Math.max(2000, Math.min(timeout, 4000))))
+  ) {
+    verdict = { ...verdict, ok: true, magic: true };
   }
   return { ...verdict, url, ms: Date.now() - started };
 }

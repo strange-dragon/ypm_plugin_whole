@@ -15,13 +15,19 @@ export function normalizeName(name) {
     .trim();
 }
 
+// 括号里常见两类内容：「(Live)」「(DJ版)」是演绎版本，必须与版本一致；
+// 「(电影《xx》主题曲)」「(《xx》动画片尾曲)」只是副标题说明，不代表另一个版本。
+const DESCRIPTIVE = /(?:电影|电视剧|网络剧|动画|动漫|剧集|综艺|纪录片|主题曲|片头曲|片尾曲|插曲|推广曲|宣传曲|概念曲|原声|OST|游戏|节目|片尾|《|》)/i;
+const PERFORMANCE = /(?:live|现场|dj|remix|伴奏|纯音乐|钢琴|吉他|指弹|翻唱|cover|变速|加速|降速|变调|调降|降调|升调|慢放|slowed|nightcore|8d|剪辑|片段|铃声|童声|女声|男声|粤语|国语|英文|演奏|翻自)/i;
+
 // 比较版本限定语本身：原版不能匹配「宿命版」，DJ 名龙版不能匹配 DJ 哭包版。
 export function versionKey(name) {
   const extras = [];
   function add(inner) {
-    let value = text(inner).toLowerCase().trim();
-    if (/^(feat\.?|ft\.?|featuring|with)\s/.test(value)) return;
-    value = value.replace(/[\s._-]+/g, "");
+    const raw = text(inner).toLowerCase().trim();
+    if (/^(feat\.?|ft\.?|featuring|with)\s/.test(raw)) return;
+    if (DESCRIPTIVE.test(raw) && !PERFORMANCE.test(raw)) return;
+    let value = raw.replace(/[\s._-]+/g, "");
     if (!value || /^(remastered?|explicit|clean|hq|高音质|高音質|完整版本)$/.test(value)) return;
     extras.push(value);
   }

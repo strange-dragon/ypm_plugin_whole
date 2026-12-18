@@ -1,4 +1,4 @@
-// 换源链路：网易云免费直链 → 酷我(移动/波点) → B站 → YT Music(yt-dlp)。
+// 换源链路：网易云免费直链 → QQ音乐(镜像无损) → 咪咕 → 酷我(移动/波点) → B站 → YT Music(yt-dlp)。
 // 逐个解析候选地址 → 播放前探测 → 自动回退；带缓存、熔断、并发合并。
 import { probe } from "./core/probe.js";
 import { cachedStream, clearStream, recentFailure, rememberFailure, rememberStream } from "./core/cache.js";
@@ -6,6 +6,8 @@ import * as health from "./core/health.js";
 import { classify } from "./core/quality.js";
 import { songUrl } from "./netease.js";
 
+import qq from "./sources/qq.js";
+import migu from "./sources/migu.js";
 import kuwoMobi from "./sources/kuwo-mobi.js";
 import kuwoBodian from "./sources/kuwo-bodian.js";
 import bilibili from "./sources/bilibili.js";
@@ -14,7 +16,7 @@ import ytmusic from "./sources/ytmusic.js";
 const BUDGET_MS = 45000; // stream 宿主上限 60s，留余量给探测。
 const VERIFY_FRESH_MS = 2 * 60 * 1000;
 
-const ALL = [kuwoMobi, kuwoBodian, bilibili, ytmusic];
+const ALL = [qq, migu, kuwoMobi, kuwoBodian, bilibili, ytmusic];
 const inflight = new Map();
 
 function unavailable(message, attempts = []) {
