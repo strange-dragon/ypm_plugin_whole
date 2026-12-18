@@ -1,0 +1,84 @@
+name: Publish plugin release
+on:
+  push:
+    branches: [main]
+    paths:
+      - plugin.json
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: plugin-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Read and check release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(jq -er '.version | select(type == "string" and test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))' plugin.json)"
+          response="$(mktemp)"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$response" 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          elif ! grep -qF '(HTTP 404)' "$response"; then
+            cat "$response" >&2
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$response" 2>&1; then
+            latest="$(jq -er '.tag_name' "$response")"
+            if [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+              [[ "$(printf '%s\n%s\n' "$tag" "$latest" | sort -V | tail -n1)" != "$tag" ]]; then
+              echo "Skipping $tag because the latest stable release is $latest."
+              exit 0
+            fi
+          elif ! grep -qF '(HTTP 404)' "$response"; then
+            cat "$response" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.version.outputs.tag != ''
+        with:
+          node-version: '24'
+      - name: Test plugin and build install ZIP
+        if: steps.version.outputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          node --test tests/local-library.test.mjs
+          asset="ypm-plugin-whole-$RELEASE_TAG.zip"
+          git archive --format=zip --prefix=ypm_plugin_whole/ --output="$asset" "$GITHUB_SHA" -- \
+            README.md plugin.json icon.png index.js i18n.js local.js models.js auth.js \
+            catalog.js gateway.js netease.js core sources helper
+          unzip -tq "$asset"
+          unzip -p "$asset" ypm_plugin_whole/plugin.json | jq -e --arg v "${RELEASE_TAG#v}" '.version == $v'
+      - name: Publish stable release and install ZIP
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha 2>&1)"; then
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "Existing $RELEASE_TAG points at a different commit." >&2
+              exit 1
+            fi
+          elif [[ "$tag_commit" != *"(HTTP 404)"* ]]; then
+            echo "$tag_commit" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" "ypm-plugin-whole-$RELEASE_TAG.zip" \
+            --target "$GITHUB_SHA" --title "$RELEASE_TAG" --generate-notes --latest
