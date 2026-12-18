@@ -71,13 +71,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          if tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha 2>&1)"; then
+          if tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>&1)"; then
+            tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
             if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
               echo "Existing $RELEASE_TAG points at a different commit." >&2
               exit 1
             fi
-          elif [[ "$tag_commit" != *"(HTTP 404)"* ]]; then
-            echo "$tag_commit" >&2
+          elif [[ "$tag_ref" != *"(HTTP 404)"* ]]; then
+            echo "$tag_ref" >&2
             exit 1
           fi
           gh release create "$RELEASE_TAG" "ypm-plugin-whole-$RELEASE_TAG.zip" \
