@@ -13,11 +13,9 @@ import struct
 import hashlib
 
 from music_folders import host_music_folders
+from artwork import find_artwork, AUDIO_EXTENSIONS
 
-AUDIO_EXT = {
-    ".mp3", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga",
-    ".opus", ".wav", ".ape", ".wma", ".aiff", ".aif", ".m4b",
-}
+
 
 
 def decode_bytes(raw, enc=0):
@@ -368,11 +366,12 @@ def scan_roots(roots, emit):
         real_root = os.path.realpath(root)
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            images = {name.casefold(): name for name in filenames}
             for filename in sorted(filenames):
                 if filename.startswith("."):
                     continue
                 ext = os.path.splitext(filename)[1].lower()
-                if ext not in AUDIO_EXT:
+                if ext not in AUDIO_EXTENSIONS:
                     continue
                 full = os.path.join(dirpath, filename)
                 try:
@@ -387,6 +386,7 @@ def scan_roots(roots, emit):
                 rel = os.path.relpath(full, root)
                 key = hashlib.md5(os.fsencode(full)).hexdigest()
                 tags = read_tags(full)
+                art = find_artwork(full, root, probe=True, adjacent=images)
                 fname_title, fname_artists = name_from_filename(filename)
                 title = clean(tags.get("title")) or fname_title
                 artists = split_artists(tags.get("artist")) or fname_artists
@@ -403,6 +403,7 @@ def scan_roots(roots, emit):
                     "duration": duration,
                     "size": stat.st_size,
                     "year": clean(tags.get("year"))[:4],
+                    **({"cover": str(art[2])} if art else {}),
                 }
                 emit(item)
                 count += 1

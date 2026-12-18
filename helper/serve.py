@@ -10,13 +10,17 @@ import os
 import sys
 import re
 import mimetypes
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 from music_folders import host_music_folders
+from artwork import find_artwork
 
 ROOTS = []
 TOKEN = ""
+COVER_TOKEN = ""
 
 
 def content_type_for(path):
@@ -40,7 +44,9 @@ class Handler(BaseHTTPRequestHandler):
     def _authorized(self):
         params = parse_qs(urlparse(self.path).query)
         token = params.get("token", [""])[0]
-        return token == TOKEN
+        expected = COVER_TOKEN if urlparse(self.path).path.startswith("/cover/") else TOKEN
+        # Compare bytes; a malformed non-ASCII URL token should be a 403.
+        return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
 
     def _resolve(self, raw_path):
         """把 /track/<key>/<rootIndex>/<relpath> 解析为对应目录内的绝对路径，越界返回 None。"""
@@ -62,6 +68,33 @@ class Handler(BaseHTTPRequestHandler):
             return full
         except Exception:
             return None
+
+    def _cover(self, headers_only):
+        path = unquote(urlparse(self.path).path).lstrip("/")
+        match = re.fullmatch(r"cover/(\d+)/(.+)", path, flags=re.DOTALL)
+        if not match:
+            return self._deny(404)
+        try:
+            root = ROOTS[int(match[1])]
+            track = os.path.join(root, match[2])
+            image = find_artwork(track, root)
+        except (IndexError, OSError, ValueError):
+            image = None
+        if not image:
+            return self._deny(404)
+        kind, data, _revision = image
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not headers_only:
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def _deny(self, code=403):
         body = b"forbidden"
@@ -85,6 +118,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._deny(403)
             return
+        if urlparse(self.path).path.startswith("/cover/"):
+            return self._cover(headers_only)
         full = self._resolve(self.path)
         if not full:
             self._deny(404)
@@ -152,12 +187,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ROOTS, TOKEN
+    global ROOTS, TOKEN, COVER_TOKEN
     if len(sys.argv) < 4:
         print("usage: serve.py <port> <token> --auto | <port> <token> <music_dir> ...", file=sys.stderr)
         sys.exit(1)
     port = int(sys.argv[1])
     TOKEN = sys.argv[2]
+    COVER_TOKEN = hashlib.md5(("cover:" + TOKEN).encode("utf-8")).hexdigest()
     args = sys.argv[3:]
     if args and args[0] == "--auto":
         ROOTS = host_music_folders()

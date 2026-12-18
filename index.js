@@ -71,7 +71,7 @@ function localAlbums(list) {
       id: `local-album:${name}`,
       name,
       artists: row.artists?.slice(0, 1).map((n) => ({ id: `local-artist:${n}`, name: n })) || [],
-      imageUrl: "",
+      imageUrl: local.coverUrl(row, true),
       trackCount: 0,
     };
     item.trackCount += 1;
@@ -98,13 +98,13 @@ export async function library({ kind = "tracks", offset = 0 } = {}) {
   }
   if (kind === "albums" || kind === "artists") {
     if (nas()) return nasPage(kind, start, 100);
-    const list = await local.scan();
+    const list = await local.scanForDisplay();
     const all = kind === "albums" ? localAlbums(list) : localArtists(list);
     return { [kind]: all.slice(start, start + 100), more: start + 100 < all.length };
   }
   const page = nas()
     ? nasPage("tracks", start, PAGE)
-    : local.scan().then((list) => ({
+    : local.scanForDisplay().then((list) => ({
         tracks: list.slice(start, start + PAGE).map(local.toTrack),
         total: list.length,
       }));
@@ -254,7 +254,7 @@ export async function album({ id } = {}) {
   if (String(id || "").startsWith(prefix)) {
     if (nas()) return nasDetail("album", id);
     const name = String(id).slice(prefix.length);
-    const list = await local.scan();
+    const list = await local.scanForDisplay();
     const rows = list.filter((row) => local.albumName(row) === name);
     return {
       album: localAlbums(rows)[0] || { id: String(id), name, trackCount: 0 },
@@ -311,7 +311,7 @@ export async function artist({ id } = {}) {
   if (String(id || "").startsWith(prefix)) {
     if (nas()) return nasDetail("artist", id);
     const name = String(id).slice(prefix.length);
-    const rows = (await local.scan()).filter((row) => (row.artists || []).includes(name));
+    const rows = (await local.scanForDisplay()).filter((row) => (row.artists || []).includes(name));
     return {
       artist: { id: String(id), name },
       tracks: rows.slice(0, 500).map(local.toTrack),
@@ -356,7 +356,7 @@ export async function search({ query, kind = "tracks", offset = 0 } = {}) {
     localCount = page.total || 0;
     localMore = Boolean(page.more);
   } else {
-    const list = await local.scan();
+    const list = await local.scanForDisplay();
     const all = kind === "albums"
       ? localAlbums(list).filter((item) => match(item.name))
       : kind === "artists"

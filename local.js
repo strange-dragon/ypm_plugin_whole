@@ -14,6 +14,7 @@ let helperError = "";     // 最近一次 helper 错误（展示给用户）
 
 let folders = [];
 let scanTask = null;
+let albumArt = new Map();
 
 const SCAN_TTL = 3 * 60 * 1000;
 
@@ -80,6 +81,10 @@ async function scanNow() {
     if (JSON.stringify(folders) !== JSON.stringify(roots)) stopServer();
     folders = roots;
     tracks = out;
+    albumArt = new Map();
+    for (const row of out) {
+      if (row.album && row.cover && !albumArt.has(row.album)) albumArt.set(row.album, row);
+    }
     tracksAt = Date.now();
     helperError = roots.length ? "" : "没有可用的音乐文件夹，请在播放器设置中添加本地音乐目录。";
     console.info(`[unlock] local scan: ${out.length} tracks from ${roots.length} folders`);
@@ -165,10 +170,27 @@ export async function ensureServer() {
   return serverTask;
 }
 
+// 只有曲库实际有封面才需要在浏览时启动现有的本机服务。
+export async function scanForDisplay() {
+  const list = await scan();
+  if (list.some((row) => row.cover)) await ensureServer();
+  return list;
+}
+
+export function coverUrl(row, albumOnly = false) {
+  const selected = !albumOnly && row.cover ? row : albumArt.get(row.album);
+  if (!server || !selected?.cover || !selected.rel) return "";
+  const segments = String(selected.rel).split(host.platform === "windows" ? /[\/\\]/ : "/");
+  const path = segments.map((segment) => encodeURIComponent(segment)).join("/");
+  const token = host.crypto.md5(`cover:${server.token}`);
+  return `${server.base}/cover/${Number(selected.root) || 0}/${path}?token=${encodeURIComponent(token)}&v=${encodeURIComponent(selected.cover)}`;
+}
+
 // 本地 key -> 宿主 Track（id 加 local: 前缀，与网络歌区分）。
 export function toTrack(row) {
   const artists = (row.artists || []).map((name) => ({ id: `local-artist:${name}`, name: String(name) }));
   const album = albumName(row);
+  const imageUrl = coverUrl(row);
   return {
     id: `local:${row.key}`,
     name: String(row.name || "未命名"),
@@ -176,6 +198,7 @@ export function toTrack(row) {
     album: {
       id: `local-album:${album}`,
       name: album,
+      ...(imageUrl ? { imageUrl } : {}),
     },
     duration: Number(row.duration) || 0,
   };
