@@ -1,14 +1,14 @@
-// 网易云扫码登录：二维码 unikey → 轮询 → 保存 Cookie 与账号信息。
+// 网易云扫码登录：eapi 取二维码 → 轮询 → 803 抓 Set-Cookie → 校验账号 → 保存。
 // Cookie 保存在 host.storage("neteaseCookie")，netease.api 每次请求自动带上。
-const ORIGIN = "https://music.163.com";
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36";
+import { api } from "./netease.js";
+
 export const COOKIE_KEY = "neteaseCookie";
 const ACCOUNT_KEY = "neteaseAccount";
 const POLL_MS = 2000;
 const MAX_MS = 9 * 60 * 1000;
 
-function fail(code, message, retryable = false) {
-  throw Object.assign(new Error(message), { code, retryable });
+function fail(code, message) {
+  throw Object.assign(new Error(message), { code, retryable: false });
 }
 
 function sleep(ms) {
@@ -19,122 +19,112 @@ export function cookieHeader() {
   return String(host.storage.get(COOKIE_KEY) || "");
 }
 
-function mergeCookies(existing, response) {
-  const map = new Map();
-  for (const pair of String(existing || "").split(";")) {
-    const i = pair.indexOf("=");
-    if (i > 0) map.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
-  }
-  let lines = [];
-  try {
-    lines = response.headers.getSetCookie ? response.headers.getSetCookie() : [];
-  } catch (_) {
-    lines = [];
-  }
-  for (const line of lines || []) {
-    const first = String(line).split(";")[0];
-    const i = first.indexOf("=");
-    if (i > 0) map.set(first.slice(0, i).trim(), first.slice(i + 1).trim());
-  }
-  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+function qrUrl(key) {
+  return `https://music.163.com/login?codekey=${encodeURIComponent(key)}`;
 }
 
-async function postForm(path, data, timeout = 12000) {
-  const cookie = cookieHeader();
-  let response;
-  try {
-    response = await fetch(ORIGIN + path, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Referer: "https://music.163.com/",
-        "User-Agent": UA,
-        ...(cookie ? { Cookie: cookie } : {}),
-      },
-      body: new URLSearchParams(data).toString(),
-      signal: AbortSignal.timeout(timeout),
-    });
-  } catch (_) {
-    fail("failed", "无法连接网易云音乐，请检查网络或稍后重试", true);
-  }
-  if (Number(response.status) === 429 || Number(response.status) >= 500) {
-    fail("failed", `网易云登录服务暂时不可用（HTTP ${response.status}），请稍后重试`, true);
-  }
-  let json = null;
-  try {
-    json = await response.json();
-  } catch (_) {
-    fail("failed", "网易云登录接口返回了无法识别的响应，请稍后重试", true);
-  }
-  return { response, json: json || {} };
-}
-
-// 申请一个登录二维码的 key。
-export async function requestKey() {
-  const { json } = await postForm("/api/login/qrcode/unikey", { type: "1", csrf_token: "" });
-  const key = String(json.unikey || "");
-  if (Number(json.code) !== 200 || !key) fail("failed", "获取网易云登录二维码失败，请稍后重试");
+// 取一个新的二维码 key。type=3 是当前客户端扫码登录用的类型。
+async function requestKey() {
+  const { result } = await api("/api/login/qrcode/unikey", { type: 3 }, {
+    cookie: "",
+    raw: true,
+    withCookie: true,
+    timeout: 12000,
+  });
+  const key = String(result?.unikey || "");
+  if (Number(result?.code) !== 200 || !key) fail("failed", "获取网易云登录二维码失败，请稍后重试");
   return key;
 }
 
-// 轮询扫码状态：800 过期 / 801 等待 / 802 已扫码待确认 / 803 成功。
-export async function pollKey(key) {
-  const { response, json } = await postForm("/api/login/qrcode/client/login", {
-    type: "1",
-    key,
-    csrf_token: "",
+// 803 后用登录 Cookie 查账号信息，顺带拿到最终 Cookie。
+async function verify(cookie) {
+  const { result, cookie: finalCookie } = await api("/api/w/nuser/account/get", {}, {
+    cookie,
+    raw: true,
+    withCookie: true,
+    timeout: 12000,
   });
-  const code = Number(json.code);
-  if (code === 803) {
-    const cookie = mergeCookies(cookieHeader(), response);
-    const account = {
-      id: String(json.userId || ""),
-      name: String(json.nickname || "网易云用户"),
-      imageUrl: String(json.avatarUrl || ""),
-    };
-    if (!/MUSIC_U=/.test(cookie) || !account.id) {
-      fail("failed", "网易云登录未返回有效的登录凭据，请重试");
-    }
-    host.storage.set(COOKIE_KEY, cookie);
-    host.storage.set(ACCOUNT_KEY, account);
-    return { code, account };
+  const profile = result?.profile;
+  if (!profile?.userId || !/MUSIC_U=/.test(finalCookie)) {
+    fail("failed", "网易云登录未返回有效的登录凭据，请重试");
   }
-  return { code, message: String(json.message || "") };
+  return {
+    cookie: finalCookie,
+    account: {
+      id: String(profile.userId),
+      name: String(profile.nickname || "网易云用户"),
+      imageUrl: String(profile.avatarUrl || ""),
+    },
+  };
 }
 
-function qrUrl(key) {
-  return `https://music.163.com/login?codekey=${key}`;
-}
+// 每次登录一个编号；重新点登录时让上一次轮询停下。
+let run = 0;
 
 // 扫码登录。最长 9 分钟，期间用 signInPrompt 刷新二维码/状态文字。
 export async function signIn() {
-  let key = await requestKey();
+  const my = ++run;
+  const alive = () => {
+    if (my !== run) fail("failed", "登录已取消");
+  };
+  const show = (prompt) => {
+    alive();
+    host.signInPrompt(prompt);
+  };
   const deadline = Date.now() + MAX_MS;
   let scanned = false;
-  host.signInPrompt({ qr: qrUrl(key), text: "请用网易云音乐 App 扫码登录" });
+  show({ text: "正在获取登录二维码…" });
+  try {
+    let key = await requestKey();
+    alive();
+    let qr = qrUrl(key);
+    show({ qr, text: "请用网易云音乐 App 扫码登录" });
 
-  while (Date.now() < deadline) {
-    await sleep(POLL_MS);
-    let result;
-    try {
-      result = await pollKey(key);
-    } catch (err) {
-      if (err && err.code === "failed" && Date.now() + POLL_MS < deadline) continue;
-      throw err;
+    while (Date.now() < deadline) {
+      await sleep(POLL_MS);
+      alive();
+      let out;
+      try {
+        out = await api("/api/login/qrcode/client/login", { key, type: 3 }, {
+          cookie: "",
+          raw: true,
+          withCookie: true,
+          timeout: 12000,
+        });
+      } catch (err) {
+        if (err?.code === "failed" && Date.now() + POLL_MS < deadline) continue;
+        throw err;
+      }
+      alive();
+      const code = Number(out.result?.code);
+      if (code === 803) {
+        const { cookie, account } = await verify(out.cookie);
+        if (my !== run) fail("failed", "登录已取消");
+        host.storage.set(COOKIE_KEY, cookie);
+        host.storage.set(ACCOUNT_KEY, account);
+        return account;
+      }
+      if (code === 800) {
+        scanned = false;
+        show({ text: "二维码已过期，正在刷新…" });
+        key = await requestKey();
+        alive();
+        qr = qrUrl(key);
+        show({ qr, text: "二维码已过期，请重新扫码" });
+        continue;
+      }
+      if (code === 802 && !scanned) {
+        scanned = true;
+        show({ qr, text: "已扫码，请在手机上确认登录" });
+      }
+      if (code === 8821) {
+        fail("failed", "扫码登录被网易云风控拦截，请稍后在官方客户端完成验证再试");
+      }
     }
-    if (result.code === 803) return result.account;
-    if (result.code === 800) {
-      key = await requestKey();
-      scanned = false;
-      host.signInPrompt({ qr: qrUrl(key), text: "二维码已过期，请重新扫码" });
-      continue;
-    }
-    if (result.code === 802 && !scanned) {
-      scanned = true;
-      host.signInPrompt({ qr: qrUrl(key), text: "已扫码，请在手机上确认登录" });
-    }
+    fail("failed", "等待扫码超时，请重新登录");
+  } finally {
+    if (my === run) host.signInPrompt();
   }
-  fail("failed", "等待扫码超时，请重新登录");
 }
 
 export function account() {

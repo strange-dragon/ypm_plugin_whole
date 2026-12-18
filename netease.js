@@ -29,11 +29,42 @@ function deviceId() {
   return String(cachedDeviceId);
 }
 
+// Cookie 字符串与 Set-Cookie 头互转：登录流程需要抓取 803 响应里的 MUSIC_U。
+export function cookieJar(cookie) {
+  const jar = {};
+  for (const part of String(cookie || "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) jar[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return jar;
+}
+
+export function mergeCookies(base, lines = []) {
+  const jar = cookieJar(base);
+  for (const line of lines || []) {
+    const first = String(line).split(";")[0];
+    const i = first.indexOf("=");
+    if (i > 0) jar[first.slice(0, i).trim()] = first.slice(i + 1).trim();
+  }
+  return Object.entries(jar).map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function setCookieLines(response) {
+  try {
+    if (typeof response.headers.getSetCookie === "function") return response.headers.getSetCookie() || [];
+    const raw = response.headers.get("set-cookie");
+    return raw ? [raw] : [];
+  } catch (_) {
+    return [];
+  }
+}
+
 // eapi：签名 + AES-128-ECB，全部由宿主 host.crypto 提供。
-export async function api(path, data = {}, { timeout = 15000 } = {}) {
+// options: cookie 指定本次请求的 Cookie；raw 不校验业务 code；withCookie 一并返回合并后的 Cookie。
+export async function api(path, data = {}, { timeout = 15000, cookie: cookieOverride, raw = false, withCookie = false } = {}) {
   if (!/^\/api\/[A-Za-z0-9/_-]+$/.test(path)) fail("failed", "无效的接口路径");
-  const cookie = String(host.storage.get("neteaseCookie") || "");
-  const csrf = /(?:^|;\s*)__csrf=([^;]+)/.exec(cookie)?.[1] || "";
+  const cookie = cookieOverride === undefined ? String(host.storage.get("neteaseCookie") || "") : String(cookieOverride || "");
+  const jar = cookieJar(cookie);
   const header = {
     os: "pc",
     appver: "3.1.11",
@@ -42,8 +73,9 @@ export async function api(path, data = {}, { timeout = 15000 } = {}) {
     osver: "Microsoft-Windows-10-Professional-build-19045-64bit",
     channel: "netease",
     resolution: "1920x1080",
-    __csrf: csrf,
+    __csrf: jar.__csrf || "",
     requestId: `${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+    ...jar,
   };
   const json = JSON.stringify({ ...data, header });
   const digest = host.crypto.md5(`nobody${path}use${json}md5forencrypt`);
@@ -77,8 +109,9 @@ export async function api(path, data = {}, { timeout = 15000 } = {}) {
   } catch (_) {
     fail("failed", "网易云返回了无法识别的响应，请稍后重试", true);
   }
+  const merged = mergeCookies(cookie, setCookieLines(response));
   const code = Number(result.code ?? 200);
-  if (code !== 200) {
+  if (!raw && code !== 200) {
     if ([301, 302, 401].includes(code)) fail("unavailable", "网易云接口要求登录或已限制访问");
     if (code === -462 || code === 405) fail("failed", "网易云要求安全验证，请稍后重试");
     fail("failed", t("网易云请求失败（{code}）：{message}", {
@@ -86,7 +119,7 @@ export async function api(path, data = {}, { timeout = 15000 } = {}) {
       message: String(result.message || result.msg || "请稍后重试").slice(0, 160),
     }));
   }
-  return result;
+  return withCookie ? { result, cookie: merged } : result;
 }
 
 // 搜索：kind = tracks / albums / artists / playlists，type 对应网易云搜索类型。
