@@ -1,5 +1,5 @@
-// 网易云扫码登录：eapi 取二维码 → 轮询 → 803 抓 Set-Cookie → 校验账号 → 保存。
-// Cookie 保存在 host.storage("neteaseCookie")，netease.api 每次请求自动带上。
+// 网易云扫码登录：移动端 eapi 取二维码 → 轮询 → 803 抓 Set-Cookie → 校验账号 → 保存。
+// 登录链路走 Android 客户端协议（PC eapi 登录易被风控）；Cookie 保存在 host.storage("neteaseCookie")。
 import { api } from "./netease.js";
 
 export const COOKIE_KEY = "neteaseCookie";
@@ -27,6 +27,7 @@ function qrUrl(key) {
 async function requestKey() {
   const { result } = await api("/api/login/qrcode/unikey", { type: 3 }, {
     cookie: "",
+    client: "mobile",
     raw: true,
     withCookie: true,
     timeout: 12000,
@@ -40,6 +41,7 @@ async function requestKey() {
 async function verify(cookie) {
   const { result, cookie: finalCookie } = await api("/api/w/nuser/account/get", {}, {
     cookie,
+    client: "mobile",
     raw: true,
     withCookie: true,
     timeout: 12000,
@@ -87,6 +89,7 @@ export async function signIn() {
       try {
         out = await api("/api/login/qrcode/client/login", { key, type: 3 }, {
           cookie: "",
+          client: "mobile",
           raw: true,
           withCookie: true,
           timeout: 12000,

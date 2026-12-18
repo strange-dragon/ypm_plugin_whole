@@ -3,10 +3,45 @@
 import { t } from "./i18n.js";
 import { trackFromSong, albumFromData, artistFromData, playlistFromData } from "./models.js";
 
-const ORIGIN = "https://interfacepc.music.163.com";
 const KEY = "e82ckenh8dichen8";
 const SEP = "-36cd479b6b5-";
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36";
+
+// 两类客户端协议：普通接口走 PC eapi；登录走 Android 客户端 eapi（PC 登录接口容易被风控）。
+const CLIENTS = {
+  pc: {
+    origin: "https://interfacepc.music.163.com",
+    headers: {
+      os: "pc",
+      appver: "3.1.11",
+      versioncode: "140",
+      osver: "Microsoft-Windows-10-Professional-build-19045-64bit",
+      channel: "netease",
+      resolution: "1920x1080",
+    },
+    ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+  },
+  mobile: {
+    origin: "https://interface.music.163.com",
+    headers: {
+      os: "android",
+      appver: "9.2.10",
+      versioncode: "170",
+      osver: "14",
+      channel: "netease",
+      resolution: "1080x2400",
+    },
+    ua: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+  },
+};
+
+function nmtid() {
+  let value = host.storage.get("neteaseNmtid");
+  if (!value) {
+    value = host.crypto.md5(`nmtid:${Date.now()}:${Math.random()}`);
+    host.storage.set("neteaseNmtid", value);
+  }
+  return String(value);
+}
 
 export function fail(code, message, retryable = false) {
   throw Object.assign(new Error(t(message)), { code, retryable });
@@ -60,22 +95,28 @@ function setCookieLines(response) {
 }
 
 // eapi：签名 + AES-128-ECB，全部由宿主 host.crypto 提供。
-// options: cookie 指定本次请求的 Cookie；raw 不校验业务 code；withCookie 一并返回合并后的 Cookie。
-export async function api(path, data = {}, { timeout = 15000, cookie: cookieOverride, raw = false, withCookie = false } = {}) {
+// options: cookie 指定本次请求的 Cookie；raw 不校验业务 code；withCookie 一并返回合并后的 Cookie；
+//          client = "pc" | "mobile" 选择协议头（登录用 mobile）。
+export async function api(path, data = {}, { timeout = 15000, cookie: cookieOverride, raw = false, withCookie = false, client = "pc" } = {}) {
   if (!/^\/api\/[A-Za-z0-9/_-]+$/.test(path)) fail("failed", "无效的接口路径");
-  const cookie = cookieOverride === undefined ? String(host.storage.get("neteaseCookie") || "") : String(cookieOverride || "");
-  const jar = cookieJar(cookie);
+  const profile = CLIENTS[client] || CLIENTS.pc;
+  const stored = cookieOverride === undefined ? String(host.storage.get("neteaseCookie") || "") : String(cookieOverride || "");
+  const jar = cookieJar(stored);
+  // 移动端 eapi 请求时带上设备 Cookie，头里也同步这些字段。
+  const attached = profile === CLIENTS.mobile
+    ? mergeCookies(stored, [
+      `os=${profile.headers.os}`,
+      `appver=${profile.headers.appver}`,
+      `deviceId=${deviceId()}`,
+      `NMTID=${nmtid()}`,
+    ])
+    : stored;
   const header = {
-    os: "pc",
-    appver: "3.1.11",
+    ...profile.headers,
     deviceId: deviceId(),
-    versioncode: "140",
-    osver: "Microsoft-Windows-10-Professional-build-19045-64bit",
-    channel: "netease",
-    resolution: "1920x1080",
     __csrf: jar.__csrf || "",
     requestId: `${Date.now()}_${Math.floor(Math.random() * 10000)}`,
-    ...jar,
+    ...cookieJar(attached),
   };
   const json = JSON.stringify({ ...data, header });
   const digest = host.crypto.md5(`nobody${path}use${json}md5forencrypt`);
@@ -83,13 +124,13 @@ export async function api(path, data = {}, { timeout = 15000, cookie: cookieOver
 
   let response;
   try {
-    response = await fetch(ORIGIN + path.replace(/^\/api\//, "/eapi/"), {
+    response = await fetch(profile.origin + path.replace(/^\/api\//, "/eapi/"), {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Referer: "https://music.163.com/",
-        "User-Agent": UA,
-        ...(cookie ? { Cookie: cookie } : {}),
+        "User-Agent": profile.ua,
+        ...(attached ? { Cookie: attached } : {}),
       },
       body: new URLSearchParams({ params }).toString(),
       signal: AbortSignal.timeout(timeout),
@@ -109,7 +150,7 @@ export async function api(path, data = {}, { timeout = 15000, cookie: cookieOver
   } catch (_) {
     fail("failed", "网易云返回了无法识别的响应，请稍后重试", true);
   }
-  const merged = mergeCookies(cookie, setCookieLines(response));
+  const merged = mergeCookies(stored, setCookieLines(response));
   const code = Number(result.code ?? 200);
   if (!raw && code !== 200) {
     if ([301, 302, 401].includes(code)) fail("unavailable", "网易云接口要求登录或已限制访问");
