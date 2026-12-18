@@ -49,6 +49,14 @@ YesPlayMusic 3.x 音乐源插件：同一个音源同时提供本地音乐与网
 | `gateway.js` + `sources/` | 换源网关与各音源 |
 | `core/` | 匹配、探测、缓存、健康检查 |
 
+## 本地回归测试
+
+需要 Node.js 22+ 和 Python 3，无需联网：
+
+```sh
+node --test tests/local-library.test.mjs
+```
+
 ## 免责声明
 
 非官方项目，与网易公司及 YesPlayMusic 作者无关。插件不提供、不存储任何音乐内容，只做本地文件读取与直链解析。请支持正版。

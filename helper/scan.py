@@ -12,6 +12,8 @@ import json
 import struct
 import hashlib
 
+from music_folders import host_music_folders
+
 AUDIO_EXT = {
     ".mp3", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga",
     ".opus", ".wav", ".ape", ".wma", ".aiff", ".aif", ".m4b",
@@ -20,7 +22,9 @@ AUDIO_EXT = {
 
 def decode_bytes(raw, enc=0):
     """ID3 文本帧解码。enc: 0=ISO-8859-1 1=UTF-16(BOM) 2=UTF-16BE 3=UTF-8"""
-    raw = raw.rstrip(b"\x00")
+    # UTF-16 的末尾零字节可能是最后一个码元的一部分，不可逐 byte 裁切。
+    if enc not in (1, 2):
+        raw = raw.rstrip(b"\x00")
     try:
         if enc == 0:
             return raw.decode("latin-1")
@@ -49,16 +53,22 @@ def parse_id3v2(data):
         tag_size = syncsafe(data[6:10])
         body = data[10:10 + tag_size]
         pos = 0
-        while pos + 10 <= len(body):
+        if data[5] & 0x40:
+            if ver == 3 and len(body) >= 4:
+                pos = 4 + int.from_bytes(body[:4], "big")
+            elif ver == 4:
+                pos = syncsafe(body[:4])
+        while pos + (6 if ver == 2 else 10) <= len(body):
             if ver == 2:
                 fid = body[pos:pos + 3].decode("latin-1", errors="replace")
                 fsize = (body[pos + 3] << 16) | (body[pos + 4] << 8) | body[pos + 5]
                 header_len = 6
             else:
                 fid = body[pos:pos + 4].decode("latin-1", errors="replace")
-                fsize = struct.unpack(">I", body[pos + 4:pos + 8])[0]
+                size_bytes = body[pos + 4:pos + 8]
+                fsize = syncsafe(size_bytes) if ver == 4 else int.from_bytes(size_bytes, "big")
                 header_len = 10
-            if not fid.strip("\x00") or fsize <= 0 or fsize > len(body) - pos:
+            if not fid.strip("\x00") or fsize <= 0 or fsize > len(body) - pos - header_len:
                 break
             content = body[pos + header_len:pos + header_len + fsize]
             pos += header_len + fsize
@@ -299,83 +309,63 @@ def name_from_filename(path):
     return clean(base), []
 
 
+def read_m4a_metadata(file, end):
+    """Read only the top-level moov atom, even when it follows a large mdat."""
+    pos = 0
+    while pos + 8 <= end:
+        file.seek(pos)
+        header = file.read(8)
+        if len(header) != 8:
+            break
+        size, typ = struct.unpack(">I4s", header)
+        if size == 1:
+            extra = file.read(8)
+            if len(extra) != 8:
+                break
+            size = int.from_bytes(extra, "big")
+            header += extra
+        elif size == 0:
+            size = end - pos
+        if size < len(header) or pos + size > end:
+            break
+        if typ == b"moov":
+            # Limit tag parsing memory; never load the audio payload.
+            if size > 16 * 1024 * 1024:
+                break
+            return parse_m4a(header + file.read(size - len(header)))
+        pos += size
+    return {}
+
+
 def read_tags(path):
     """读取单个文件标签，返回 dict。"""
     info = {"title": "", "artist": "", "album": "", "year": "", "duration_ms": 0}
     try:
         with open(path, "rb") as f:
-            head = f.read(1024 * 512)
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            tail = b""
-            if size > 128:
-                f.seek(size - 128)
-                tail = f.read(128)
             ext = os.path.splitext(path)[1].lower()
-            if ext == ".mp3":
-                info.update(parse_id3v2(head))
-                if not info["title"]:
-                    info.update(parse_id3v1(tail))
+            if ext in (".m4a", ".m4b", ".mp4"):
+                info.update(read_m4a_metadata(f, os.fstat(f.fileno()).st_size))
+            elif ext == ".mp3":
+                head = f.read(1024 * 512)
+                parsed = parse_id3v2(head)
+                if not all(parsed.get(k) for k in ("title", "artist", "album", "year")) and f.seek(0, os.SEEK_END) >= 128:
+                    f.seek(-128, os.SEEK_END)
+                    info.update(parse_id3v1(f.read(128)))
+                info.update({k: v for k, v in parsed.items() if v})
             elif ext == ".flac":
-                info.update(parse_flac(head))
-            elif ext in (".m4a", ".m4b", ".mp4", ".aac"):
-                info.update(parse_m4a(head))
+                info.update(parse_flac(f.read(1024 * 512)))
             elif ext in (".ogg", ".oga", ".opus"):
-                info.update(parse_ogg(head))
+                info.update(parse_ogg(f.read(1024 * 512)))
     except Exception as e:
         print(f"# skip read {path}: {e}", file=sys.stderr)
     return info
 
 
-def app_support_dirs():
-    """YesPlayMusic 的应用数据目录（发布版在前，dev 版兜底）。"""
-    home = os.path.expanduser("~")
-    if sys.platform == "darwin":
-        base = os.path.join(home, "Library", "Application Support")
-        names = ("YesPlayMusic", "YesPlayMusic-dev")
-    elif sys.platform == "win32":
-        base = os.environ.get("APPDATA") or home
-        names = ("YesPlayMusic", "YesPlayMusic-dev")
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-        names = ("YesPlayMusic", "YesPlayMusic-dev")
-    return [os.path.join(base, n) for n in names]
-
-
-def host_music_folders():
-    """直接复用播放器的本地音乐文件夹配置（prefs.json 的 musicFolders）。"""
-    folders = None
-    for support in app_support_dirs():
-        prefs = os.path.join(support, "prefs.json")
-        if not os.path.isfile(prefs):
-            continue
-        try:
-            with open(prefs, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except Exception:
-            continue
-        value = data.get("musicFolders")
-        if isinstance(value, list):
-            folders = [str(x) for x in value if isinstance(x, str) and str(x).strip()]
-            break
-    if folders is None:
-        # 播放器从未改过设置时，它自己的默认目录就是这两个里存在的。
-        folders = [os.path.join(os.path.expanduser("~"), "Music"),
-                   os.path.join(os.path.expanduser("~"), "Documents", "Music")]
-    out, seen = [], set()
-    for folder in folders:
-        full = os.path.abspath(os.path.expanduser(folder))
-        if full in seen or not os.path.isdir(full):
-            continue
-        seen.add(full)
-        out.append(full)
-    return out
-
-
-def scan_roots(roots):
+def scan_roots(roots, emit):
     count = 0
     seen_paths = set()
     for root_index, root in enumerate(roots):
+        real_root = os.path.realpath(root)
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             for filename in sorted(filenames):
@@ -387,14 +377,15 @@ def scan_roots(roots):
                 full = os.path.join(dirpath, filename)
                 try:
                     real = os.path.realpath(full)
-                    if real in seen_paths:
+                    # 播放服务不读取目录之外的文件；不要把无法播放的外部链接加入曲库。
+                    if real in seen_paths or os.path.commonpath((real_root, real)) != real_root:
                         continue
                     stat = os.stat(full)
                 except Exception:
                     continue
                 seen_paths.add(real)
                 rel = os.path.relpath(full, root)
-                key = hashlib.md5(full.encode("utf-8")).hexdigest()
+                key = hashlib.md5(os.fsencode(full)).hexdigest()
                 tags = read_tags(full)
                 fname_title, fname_artists = name_from_filename(filename)
                 title = clean(tags.get("title")) or fname_title
@@ -413,27 +404,58 @@ def scan_roots(roots):
                     "size": stat.st_size,
                     "year": clean(tags.get("year"))[:4],
                 }
-                print(json.dumps(item, ensure_ascii=False), flush=True)
+                emit(item)
                 count += 1
     return count
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("usage: scan.py --auto | <music_dir> ...", file=sys.stderr)
-        sys.exit(1)
-    if sys.argv[1] == "--auto":
-        roots = host_music_folders()
-    else:
-        roots = []
-        for raw in sys.argv[1:]:
-            root = os.path.abspath(os.path.expanduser(raw))
-            if not os.path.isdir(root):
-                print(json.dumps({"error": "目录不存在: " + root}, ensure_ascii=False))
-                sys.exit(1)
-            roots.append(root)
-    count = scan_roots(roots)
-    print(json.dumps({"__done__": True, "count": count, "folders": roots}, ensure_ascii=False), flush=True)
+    args = sys.argv[1:]
+    framed = bool(args and args[0] == "--framed")
+    if framed:
+        args.pop(0)
+
+    def write(row):
+        print(json.dumps(row, ensure_ascii=True), flush=True)
+
+    if not args:
+        sys.exit("usage: scan.py [--framed] --auto [--host-data-dir PATH] | <music_dir> ...")
+    try:
+        if args[0] == "--auto":
+            data_dir = args[2] if len(args) == 3 and args[1] == "--host-data-dir" else None
+            roots = host_music_folders(data_dir)
+        else:
+            roots = [os.path.abspath(os.path.expanduser(raw)) for raw in args]
+            for root in roots:
+                if not os.path.isdir(root):
+                    raise ValueError("目录不存在: " + root)
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
+
+    # v3.0.0 对 stdout 行有缓冲上限，并可能在子进程退出时先报告 EOF。
+    # 按批等待消费确认，最后一批也等确认，避免大量曲目或扫完瞬间丢数据。
+    batch = []
+
+    def frame(row):
+        write(row)
+        control = sys.stdin.readline()
+        if not row.get("__done__") and control.strip() != "next":
+            sys.exit("本地音乐扫描已取消")
+
+    def emit(row):
+        if not framed:
+            write(row)
+            return
+        batch.append(row)
+        if len(batch) >= 64:
+            frame({"tracks": batch})
+            batch.clear()
+
+    count = scan_roots(roots, emit)
+    if batch:
+        frame({"tracks": batch})
+    done = {"__done__": True, "count": count, "folders": roots}
+    (frame if framed else write)(done)
 
 
 if __name__ == "__main__":

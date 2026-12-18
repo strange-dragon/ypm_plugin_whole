@@ -12,6 +12,9 @@ let server = null;        // { proc, port, token, base }
 let serverTask = null;    // 启动中的 Promise，避免并发重复启动
 let helperError = "";     // 最近一次 helper 错误（展示给用户）
 
+let folders = [];
+let scanTask = null;
+
 const SCAN_TTL = 3 * 60 * 1000;
 
 // 本地音乐直接复用播放器配置：scan.py --auto 读取播放器的 musicFolders（未设置时用 ~/Music、~/Documents/Music）。
@@ -20,76 +23,80 @@ export function enabled() {
 }
 
 export function musicDirs() {
-  const dirs = host.storage.get("localFolders");
-  return Array.isArray(dirs) ? dirs.map(String) : [];
+  return [...folders];
 }
 
 function fail(code, message) {
   throw Object.assign(new Error(t(message)), { code });
 }
 
-// 判断本机程序权限是否被允许：先试一次轻量调用，未授权时 host.spawn 会抛错。
-function canSpawn() {
-  try {
-    const p = host.spawn("python3", ["-c", "pass"]);
-    p.wait().catch(() => {});
-    return true;
-  } catch (_) {
-    return false;
-  }
+function stopServer() {
+  const old = server;
+  server = null;
+  try { old?.proc.kill(); } catch (_) {}
 }
 
-// 逐行读进程 stdout 直到结束，返回行数组。
-async function readAllLines(proc, timeoutMs = 25000) {
-  const lines = [];
-  const timer = setTimeout(() => {
-    try { proc.kill(); } catch (_) {}
-  }, timeoutMs);
-  try {
-    for (;;) {
-      const line = await proc.readLine();
-      if (line == null) break;
-      lines.push(line);
-    }
-    return lines;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// 扫描播放器配置的音乐目录，返回 [{key,path,rel,root,name,artists,album,duration,size,year}]
+// 扫描播放器配置的音乐目录。未完成或失败不缓存空列表，也保留上次成功的曲库。
 export async function scan({ force = false } = {}) {
+  if (scanTask) return scanTask;
   if (!force && tracks && Date.now() - tracksAt < SCAN_TTL) return tracks;
+  scanTask = scanNow().finally(() => { scanTask = null; });
+  return scanTask;
+}
 
+async function scanNow() {
+  const args = [SCAN(), "--framed", "--auto"];
+  if (host.dataDir) args.push("--host-data-dir", String(host.dataDir));
   let proc;
+  let timer;
   try {
-    proc = host.spawn("python3", [SCAN(), "--auto"]);
+    proc = host.spawn("python3", args);
+    const scanOutput = async () => {
+      const out = [];
+      for (;;) {
+        const line = await proc.readLine();
+        if (line == null) throw new Error("扫描程序提前退出");
+        const row = JSON.parse(line);
+        if (row.__done__) {
+          if (row.count !== out.length || !Array.isArray(row.folders)) {
+            throw new Error("本地曲库扫描结果不完整");
+          }
+          proc.closeStdin(); // 结果已完整送达，结束 helper。
+          return { out, roots: row.folders };
+        }
+        if (!Array.isArray(row.tracks)) throw new Error("本地曲库扫描协议异常");
+        for (const track of row.tracks) {
+          if (track?.key && track.path) out.push(track);
+        }
+        proc.write("next\n");
+      }
+    };
+    const { out, roots } = await Promise.race([
+      scanOutput(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("扫描超时")), 24000);
+      }),
+    ]);
+    if (JSON.stringify(folders) !== JSON.stringify(roots)) stopServer();
+    folders = roots;
+    tracks = out;
+    tracksAt = Date.now();
+    helperError = roots.length ? "" : "没有可用的音乐文件夹，请在播放器设置中添加本地音乐目录。";
+    console.info(`[unlock] local scan: ${out.length} tracks from ${roots.length} folders`);
+    return tracks;
   } catch (error) {
-    helperError = "未允许运行本机程序，无法读取本地音乐。请在插件菜单里允许运行本机程序。";
-    console.warn(`[unlock] local scan spawn failed: ${error?.message || error}`);
+    let detail = "";
+    try { detail = String(proc?.errorOutput() || "").trim().split("\n").slice(-1)[0]; } catch (_) {}
+    const reason = detail || error?.message || String(error);
+    helperError = proc
+      ? `本地曲库扫描失败：${reason}`
+      : `无法启动 Python 3：${reason}。请确认已安装 Python 3，并在插件菜单中允许运行本机程序。`;
+    console.warn(`[unlock] ${helperError}`);
+    try { proc?.kill(); } catch (_) {}
     return tracks || [];
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
-
-  const lines = await readAllLines(proc, 40000);
-  const out = [];
-  for (const line of lines) {
-    let row;
-    try { row = JSON.parse(line); } catch (_) { continue; }
-    if (row.__done__) {
-      try { host.storage.set("localFolders", Array.isArray(row.folders) ? row.folders : []); } catch (_) {}
-      continue;
-    }
-    if (row.error) {
-      helperError = row.error;
-      continue;
-    }
-    if (row.key && row.path) out.push(row);
-  }
-  helperError = "";
-  tracks = out;
-  tracksAt = Date.now();
-  console.info(`[unlock] local scan: ${out.length} tracks from ${musicDirs().join(", ") || "无目录"}`);
-  return out;
 }
 
 export function cachedTracks() {
@@ -107,9 +114,10 @@ export async function ensureServer() {
       token = host.crypto.md5(`${Date.now()}:${Math.random()}`);
       host.storage.set("localToken", token);
     }
+    const roots = folders;
     let proc;
     try {
-      proc = host.spawn("python3", [SERVE(), "0", token, "--auto"]);
+      proc = host.spawn("python3", [SERVE(), "0", token, ...roots]);
     } catch (error) {
       helperError = "未允许运行本机程序，无法播放本地文件。请在插件菜单里允许运行本机程序。";
       console.warn(`[unlock] local serve spawn failed: ${error?.message || error}`);
@@ -117,19 +125,28 @@ export async function ensureServer() {
     }
     // 只读第一行 READY，之后服务保持运行。
     let port = 0;
+    let timer;
     try {
       const line = await Promise.race([
         proc.readLine(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("serve timeout")), 8000)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("serve timeout")), 5000);
+        }),
       ]);
       const m = /READY\s+(\d+)/.exec(String(line || ""));
       if (m) port = Number(m[1]);
     } catch (error) {
       console.warn(`[unlock] local serve ready failed: ${error?.message || error}`);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (roots !== folders && JSON.stringify(roots) !== JSON.stringify(folders)) {
+      try { proc.kill(); } catch (_) {}
+      return null;
     }
     if (!port) {
       try { proc.kill(); } catch (_) {}
-      helperError = "本地播放服务启动失败，请检查端口占用。";
+      helperError = "本地播放服务启动失败，请检查音乐目录及插件日志。";
       return null;
     }
     helperError = "";
@@ -139,25 +156,33 @@ export async function ensureServer() {
       token,
       base: `http://127.0.0.1:${port}`,
     };
+    const active = server;
+    const clear = () => { if (server === active) server = null; };
+    proc.wait().then(clear, clear);
     console.info(`[unlock] local server ready on ${port}`);
-    return server;
+    return active;
   })().finally(() => { serverTask = null; });
   return serverTask;
 }
 
 // 本地 key -> 宿主 Track（id 加 local: 前缀，与网络歌区分）。
 export function toTrack(row) {
-  const artists = (row.artists || []).map((name) => ({ id: "", name: String(name) }));
+  const artists = (row.artists || []).map((name) => ({ id: `local-artist:${name}`, name: String(name) }));
+  const album = albumName(row);
   return {
     id: `local:${row.key}`,
     name: String(row.name || "未命名"),
     artists,
     album: {
-      id: `local-album:${row.album || ""}`,
-      name: String(row.album || "未知专辑"),
+      id: `local-album:${album}`,
+      name: album,
     },
     duration: Number(row.duration) || 0,
   };
+}
+
+export function albumName(row) {
+  return String(row.album || "未知专辑");
 }
 
 export function isLocalId(id) {
@@ -186,7 +211,7 @@ export async function streamOf(id, requestedQuality = "high") {
   const key = keyOfLocalId(id);
   const list = await scan();
   const row = list.find((item) => item.key === key);
-  if (!row) fail("unavailable", "未找到本地文件，请重新扫描曲库");
+  if (!row) fail("unavailable", helperError || "未找到本地文件，请重新扫描曲库");
   const srv = await ensureServer();
   if (!srv) fail("unavailable", helperError || "本地播放服务不可用");
 
@@ -215,6 +240,6 @@ export function status() {
     scannedAt: tracksAt,
     serverPort: server?.port || 0,
     error: helperError,
-    canSpawn: canSpawn(),
+
   };
 }

@@ -47,46 +47,45 @@ async function netLibrary() {
   return next;
 }
 
+function localAlbums(list) {
+  const groups = new Map();
+  for (const row of list) {
+    const name = local.albumName(row);
+    const item = groups.get(name) || {
+      id: `local-album:${name}`,
+      name,
+      artists: row.artists?.slice(0, 1).map((n) => ({ id: `local-artist:${n}`, name: n })) || [],
+      imageUrl: "",
+      trackCount: 0,
+    };
+    item.trackCount += 1;
+    groups.set(name, item);
+  }
+  return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
+}
+
+function localArtists(list) {
+  const groups = new Map();
+  for (const row of list) {
+    for (const name of row.artists || []) {
+      if (!groups.has(name)) groups.set(name, { id: `local-artist:${name}`, name, imageUrl: "" });
+    }
+  }
+  return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
+}
+
 export async function library({ kind = "tracks", offset = 0 } = {}) {
-  const list = await local.scan();
   const start = Math.max(0, Number(offset) || 0);
-  const net = await netLibrary();
-
   if (kind === "playlists") {
-    const playlists = net.playlists.slice(start, start + 100);
-    return { playlists, more: start + 100 < net.playlists.length };
+    const { playlists } = await netLibrary();
+    return { playlists: playlists.slice(start, start + 100), more: start + 100 < playlists.length };
   }
-
-  if (kind === "albums") {
-    const groups = new Map();
-    for (const row of list) {
-      const name = row.album || "未知专辑";
-      const item = groups.get(name) || {
-        id: `local-album:${name}`,
-        name,
-        artists: row.artists?.slice(0, 1).map((n) => ({ id: "", name: n })) || [],
-        imageUrl: "",
-        trackCount: 0,
-      };
-      item.trackCount += 1;
-      groups.set(name, item);
-    }
-    const albums = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
-    return { albums: albums.slice(start, start + 100), more: start + 100 < albums.length };
+  if (kind === "albums" || kind === "artists") {
+    const list = await local.scan();
+    const all = kind === "albums" ? localAlbums(list) : localArtists(list);
+    return { [kind]: all.slice(start, start + 100), more: start + 100 < all.length };
   }
-
-  if (kind === "artists") {
-    const groups = new Map();
-    for (const row of list) {
-      for (const name of row.artists || []) {
-        const item = groups.get(name) || { id: `local-artist:${name}`, name, imageUrl: "" };
-        groups.set(name, item);
-      }
-    }
-    const artists = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
-    return { artists: artists.slice(start, start + 100), more: start + 100 < artists.length };
-  }
-
+  const [list, net] = await Promise.all([local.scan(), netLibrary()]);
   // 歌曲：本地曲目在前，网易云红心歌曲在后。
   const localTracks = list.map(local.toTrack);
   const total = localTracks.length + net.likedIds.length;
@@ -236,10 +235,10 @@ export async function album({ id } = {}) {
   if (String(id || "").startsWith(prefix)) {
     const name = String(id).slice(prefix.length);
     const list = await local.scan();
-    const tracks = list.filter((row) => (row.album || "未知专辑") === name).map(local.toTrack);
+    const rows = list.filter((row) => local.albumName(row) === name);
     return {
-      album: { id: String(id), name, trackCount: tracks.length },
-      tracks,
+      album: localAlbums(rows)[0] || { id: String(id), name, trackCount: 0 },
+      tracks: rows.map(local.toTrack),
     };
   }
   const albumId = netease.numericId(id);
@@ -292,24 +291,41 @@ export async function album({ id } = {}) {
 export async function search({ query, kind = "tracks", offset = 0 } = {}) {
   const q = String(query || "").trim();
   const start = Math.max(0, Number(offset) || 0);
-  if (!q) return { tracks: [], more: false };
-
-  let localTracks = [];
-  if (kind === "tracks" && start === 0) {
-    const list = local.cachedTracks();
-    const needle = q.toLowerCase();
-    localTracks = list
-      .filter((row) => [row.name, row.album, ...(row.artists || [])].join(" ").toLowerCase().includes(needle))
-      .slice(0, 20)
-      .map(local.toTrack);
+  if (!q) return { [kind]: [], more: false };
+  if (!["tracks", "albums", "artists"].includes(kind)) {
+    return netease.search({ query: q, kind, offset: start });
   }
 
-  const remote = await netease.search({ query: q, kind, offset: start });
-  if (kind !== "tracks") return remote;
-
+  const limit = 30;
+  const needle = q.toLowerCase();
+  const match = (text) => String(text || "").toLowerCase().includes(needle);
+  // 首屏让远程查询和初次本地扫描并行。固定用包封结果，避免丢弃远程第一页时抛出未处理异常。
+  const remoteAt = (offset, size) =>
+    netease.search({ query: q, kind, offset, limit: size }).then(
+      (result) => ({ result }),
+      (error) => ({ error }),
+    );
+  const firstRemote = start === 0 ? remoteAt(0, limit) : null;
+  const list = await local.scan();
+  const all = kind === "albums"
+    ? localAlbums(list).filter((item) => match(item.name))
+    : kind === "artists"
+      ? localArtists(list).filter((item) => match(item.name))
+      : list.filter((row) => match([row.name, row.album, ...(row.artists || [])].join(" ")));
+  const selected = all.slice(start, start + limit);
+  const items = kind === "tracks" ? selected.map(local.toTrack) : selected;
+  // 宿主 offset 包含已经展示的本地条数；网易云只收自己的 offset。
+  if (selected.length === limit) return { [kind]: items, more: true };
+  const remoteOffset = Math.max(0, start - all.length);
+  const { result, error } = await (firstRemote || remoteAt(remoteOffset, limit - selected.length));
+  if (error) {
+    if (!items.length) throw error;
+    return { [kind]: items, more: false };
+  }
   return {
-    tracks: [...localTracks, ...(remote.tracks || [])],
-    more: Boolean(remote.more),
+    [kind]: [...items, ...(result[kind] || [])],
+    more: Boolean(result.more),
+    ...(result.total ? { total: all.length + result.total } : {}),
   };
 }
 
@@ -401,8 +417,10 @@ export function trackMenu({ track } = {}) {
 export async function menuAction({ id, track } = {}) {
   if (id === "copyId" && track?.id) return { copy: String(track.id) };
   if (id === "rescan") {
-    await local.scan({ force: true });
-    return { toast: "本地曲库已重新扫描" };
+    const tracks = await local.scan({ force: true });
+    const error = local.status().error;
+    if (!error) host.cache?.invalidate();
+    return { toast: error || `本地曲库已重新扫描，共 ${tracks.length} 首歌曲` };
   }
   return {};
 }
