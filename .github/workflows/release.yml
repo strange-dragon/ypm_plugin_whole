@@ -58,7 +58,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          node --test tests/local-library.test.mjs
+          node --test tests/*.test.mjs
           asset="ypm-plugin-whole-$RELEASE_TAG.zip"
           git archive --format=zip --prefix=ypm_plugin_whole/ --output="$asset" "$GITHUB_SHA" -- \
             README.md plugin.json icon.png index.js i18n.js local.js models.js auth.js \

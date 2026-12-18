@@ -5,7 +5,7 @@ import * as local from "./local.js";
 import * as catalog from "./catalog.js";
 import * as auth from "./auth.js";
 import { resolveStream } from "./gateway.js";
-import { trackFromSong, playlistFromData } from "./models.js";
+import { trackFromSong, playlistFromData, artistFromData, albumFromData } from "./models.js";
 
 // ── 账号：网易云扫码登录 ──
 
@@ -28,6 +28,22 @@ export async function profile() {
 // ── 音乐库：本地曲库 + 网易云红心歌曲 / 歌单 ──
 
 const PAGE = 200;
+const NAS_KINDS = ["tracks", "albums", "artists"];
+const nas = () => host.localLibrary;
+const available = async () => Boolean(await nas()?.available());
+const empty = (kind) => ({ [kind]: [], total: 0, more: false });
+
+async function nasPage(kind, offset, limit, query = "") {
+  if (!await available()) return empty(kind);
+  return nas().page({ kind, offset, limit, query });
+}
+
+async function nasDetail(kind, id) {
+  if (!await available()) {
+    throw Object.assign(new Error("请在 webMusic 插件设置中开启「读取 NAS 本地曲库」。"), { code: "setup" });
+  }
+  return nas()[kind](id);
+}
 const NET_TTL = 5 * 60 * 1000;
 let netCache = { at: 0, uid: "", playlists: [], likedIds: [] };
 
@@ -81,21 +97,24 @@ export async function library({ kind = "tracks", offset = 0 } = {}) {
     return { playlists: playlists.slice(start, start + 100), more: start + 100 < playlists.length };
   }
   if (kind === "albums" || kind === "artists") {
+    if (nas()) return nasPage(kind, start, 100);
     const list = await local.scan();
     const all = kind === "albums" ? localAlbums(list) : localArtists(list);
     return { [kind]: all.slice(start, start + 100), more: start + 100 < all.length };
   }
-  const [list, net] = await Promise.all([local.scan(), netLibrary()]);
+  const page = nas()
+    ? nasPage("tracks", start, PAGE)
+    : local.scan().then((list) => ({
+        tracks: list.slice(start, start + PAGE).map(local.toTrack),
+        total: list.length,
+      }));
+  const [{ tracks: localTracks, total: localCount }, net] = await Promise.all([page, netLibrary()]);
   // 歌曲：本地曲目在前，网易云红心歌曲在后。
-  const localTracks = list.map(local.toTrack);
-  const total = localTracks.length + net.likedIds.length;
-  const tracks = [];
-  if (start < localTracks.length) {
-    tracks.push(...localTracks.slice(start, start + PAGE));
-  }
+  const total = localCount + net.likedIds.length;
+  const tracks = [...localTracks];
   const need = PAGE - tracks.length;
   if (need > 0 && net.likedIds.length) {
-    const likedStart = Math.max(0, start - localTracks.length);
+    const likedStart = Math.max(0, start - localCount);
     const ids = net.likedIds.slice(likedStart, likedStart + need);
     if (ids.length) {
       const songs = await netease.songsByIds(ids).catch(() => []);
@@ -233,6 +252,7 @@ export async function album({ id } = {}) {
   // 本地专辑：id 形如 local-album:<名字>
   const prefix = "local-album:";
   if (String(id || "").startsWith(prefix)) {
+    if (nas()) return nasDetail("album", id);
     const name = String(id).slice(prefix.length);
     const list = await local.scan();
     const rows = list.filter((row) => local.albumName(row) === name);
@@ -286,13 +306,36 @@ export async function album({ id } = {}) {
   }
 }
 
+export async function artist({ id } = {}) {
+  const prefix = "local-artist:";
+  if (String(id || "").startsWith(prefix)) {
+    if (nas()) return nasDetail("artist", id);
+    const name = String(id).slice(prefix.length);
+    const rows = (await local.scan()).filter((row) => (row.artists || []).includes(name));
+    return {
+      artist: { id: String(id), name },
+      tracks: rows.slice(0, 500).map(local.toTrack),
+      albums: localAlbums(rows).slice(0, 200),
+      related: [],
+    };
+  }
+  const artistId = netease.numericId(id);
+  const data = await netease.api(`/api/v1/artist/${artistId}`, {}, { timeout: 12000 });
+  return {
+    artist: artistFromData(data.artist) || { id: artistId, name: "" },
+    tracks: (data.hotSongs || []).map(trackFromSong).filter(Boolean),
+    albums: (data.hotAlbums || []).map(albumFromData).filter(Boolean),
+    related: [],
+  };
+}
+
 // ── 搜索：本地匹配 + 网络结果合并 ──
 
 export async function search({ query, kind = "tracks", offset = 0 } = {}) {
   const q = String(query || "").trim();
   const start = Math.max(0, Number(offset) || 0);
   if (!q) return { [kind]: [], more: false };
-  if (!["tracks", "albums", "artists"].includes(kind)) {
+  if (!NAS_KINDS.includes(kind)) {
     return netease.search({ query: q, kind, offset: start });
   }
 
@@ -306,18 +349,28 @@ export async function search({ query, kind = "tracks", offset = 0 } = {}) {
       (error) => ({ error }),
     );
   const firstRemote = start === 0 ? remoteAt(0, limit) : null;
-  const list = await local.scan();
-  const all = kind === "albums"
-    ? localAlbums(list).filter((item) => match(item.name))
-    : kind === "artists"
-      ? localArtists(list).filter((item) => match(item.name))
-      : list.filter((row) => match([row.name, row.album, ...(row.artists || [])].join(" ")));
-  const selected = all.slice(start, start + limit);
-  const items = kind === "tracks" ? selected.map(local.toTrack) : selected;
+  let items, localCount, localMore;
+  if (nas()) {
+    const page = await nasPage(kind, start, limit, q);
+    items = page[kind] || [];
+    localCount = page.total || 0;
+    localMore = Boolean(page.more);
+  } else {
+    const list = await local.scan();
+    const all = kind === "albums"
+      ? localAlbums(list).filter((item) => match(item.name))
+      : kind === "artists"
+        ? localArtists(list).filter((item) => match(item.name))
+        : list.filter((row) => match([row.name, row.album, ...(row.artists || [])].join(" ")));
+    const selected = all.slice(start, start + limit);
+    items = kind === "tracks" ? selected.map(local.toTrack) : selected;
+    localCount = all.length;
+    localMore = start + selected.length < localCount;
+  }
   // 宿主 offset 包含已经展示的本地条数；网易云只收自己的 offset。
-  if (selected.length === limit) return { [kind]: items, more: true };
-  const remoteOffset = Math.max(0, start - all.length);
-  const { result, error } = await (firstRemote || remoteAt(remoteOffset, limit - selected.length));
+  if (items.length === limit || localMore) return { [kind]: items, more: true };
+  const remoteOffset = Math.max(0, start - localCount);
+  const { result, error } = await (firstRemote || remoteAt(remoteOffset, limit - items.length));
   if (error) {
     if (!items.length) throw error;
     return { [kind]: items, more: false };
@@ -325,7 +378,7 @@ export async function search({ query, kind = "tracks", offset = 0 } = {}) {
   return {
     [kind]: [...items, ...(result[kind] || [])],
     more: Boolean(result.more),
-    ...(result.total ? { total: all.length + result.total } : {}),
+    ...(result.total ? { total: localCount + result.total } : {}),
   };
 }
 
@@ -333,7 +386,8 @@ export async function suggest({ query } = {}) {
   const q = String(query || "").trim();
   if (!q) return [];
   const out = [];
-  for (const row of local.cachedTracks()) {
+  const rows = nas() && q ? (await nasPage("tracks", 0, 20, q)).tracks : local.cachedTracks();
+  for (const row of rows) {
     const name = String(row.name || "");
     if (name.toLowerCase().includes(q.toLowerCase()) && !out.includes(name)) out.push(name);
     if (out.length >= 4) break;
@@ -357,19 +411,25 @@ export async function lyrics({ id } = {}) {
 // ── 播放：本地优先，本地没有或失败才走网络换源 ──
 
 // 按歌名+歌手+时长在网络曲目里找本地同款，避免翻唱/伴奏冒充。
-function findLocalMatch(track) {
+async function findLocalMatch(track) {
   if (!track?.name) return null;
-  const list = local.cachedTracks();
+  const list = nas()
+    ? (await nasPage("tracks", 0, 30, track.name)).tracks.map((row) => ({
+        key: row.id, name: row.name, artists: (row.artists || []).map((a) => a.name), duration: row.duration,
+      }))
+    : local.cachedTracks();
   if (!list.length) return null;
   const wantArtist = (track.artists || []).map((a) => a.name).filter(Boolean).join(" ");
   return local.pickLocalMatch(list, track.name, wantArtist, Number(track.duration) || 0);
 }
 
+const localStream = (id, quality) => nas() ? nasDetail("stream", id) : local.streamOf(id, quality);
+
 export async function stream({ id, quality = "high" } = {}) {
   // 明确的本地曲目：直接播本地。
   if (local.isLocalId(id)) {
     try {
-      return await local.streamOf(id, quality);
+      return await localStream(id, quality);
     } catch (error) {
       console.warn(`[unlock] local stream failed: ${error?.message || error}`);
       // 本地播放失败（文件 moved / 服务未起），继续走网络兜底。
@@ -391,10 +451,10 @@ export async function stream({ id, quality = "high" } = {}) {
   }
   if (!track) track = { id: songId, name: "", artists: [], album: {}, duration: 0 };
 
-  const match = findLocalMatch(track);
+  const match = await findLocalMatch(track).catch(() => null);
   if (match) {
     try {
-      const stream = await local.streamOf(`local:${match.key}`, quality);
+      const stream = await localStream(nas() ? match.key : `local:${match.key}`, quality);
       console.info(`[unlock] ${songId} -> local ${match.name}`);
       return stream;
     } catch (error) {
@@ -410,13 +470,20 @@ export async function stream({ id, quality = "high" } = {}) {
 export function trackMenu({ track } = {}) {
   const items = [];
   if (track?.id) items.push({ id: "copyId", title: "复制歌曲 ID" });
-  if (local.isLocalId(track?.id)) items.push({ id: "rescan", title: "重新扫描本地曲库" });
+  if (local.isLocalId(track?.id)) items.push(nas()
+    ? { id: "rescan", title: "刷新 NAS 曲库" }
+    : { id: "rescan", title: "重新扫描本地曲库" });
   return items;
 }
 
 export async function menuAction({ id, track } = {}) {
   if (id === "copyId" && track?.id) return { copy: String(track.id) };
   if (id === "rescan") {
+    if (nas()) {
+      if (!await available()) return { toast: "请开启「读取 NAS 本地曲库」。" };
+      host.cache?.invalidate();
+      return { toast: "已刷新。需要扫描文件时，请使用 webMusic 的本地曲库扫描。" };
+    }
     const tracks = await local.scan({ force: true });
     const error = local.status().error;
     if (!error) host.cache?.invalidate();

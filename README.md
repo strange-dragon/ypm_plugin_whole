@@ -22,7 +22,7 @@ YesPlayMusic 3.x 音乐源插件：同一个音源同时提供本地音乐与网
 
 ## 安装
 
-需要 YesPlayMusic 3.0.0 及以上，本机装有 Python 3。
+桌面版需要 YesPlayMusic 3.0.0 及以上，读取本地曲库需要本机 Python 3。Docker 版使用支持 NAS 本地曲库插件权限的 webMusic，不需要 Python。
 
 1. `设置 → 插件 → 安装插件`，粘贴 `github.com/strange-dragon/ypm_plugin_whole`；或下载 Release zip 后「从本地文件夹安装」。
 2. 确认权限并安装，然后在插件卡片的 `⋯` 菜单里勾选 **允许运行本机程序**（本地曲库必需）。
@@ -31,6 +31,12 @@ YesPlayMusic 3.x 音乐源插件：同一个音源同时提供本地音乐与网
 可选：本机安装 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) 后自动启用 YouTube Music 音源，未安装自动跳过。
 
 ## 本地曲库
+
+### webMusic / Dockge
+
+在 webMusic 本地库配置并扫描已挂载的目录；安装或更新「云音桥」后，管理员在插件设置中打开「读取 NAS 本地曲库」。切换到云音桥即可在同一入口查看、搜索和播放服务器索引里的歌曲、专辑和歌手，不用切回本地源。无需开启「允许运行本机程序」。旧版 webMusic 未支持这项权限时，请先升级宿主。
+
+### YesPlayMusic 桌面版
 
 - 直接复用播放器里设置的本地音乐文件夹，无需在插件里重复设置。
 - 在播放器里增删音乐文件夹后，右键任意本地歌曲 →「重新扫描本地曲库」立即生效（否则 3 分钟自动重扫）。
@@ -54,7 +60,7 @@ YesPlayMusic 3.x 音乐源插件：同一个音源同时提供本地音乐与网
 需要 Node.js 22+ 和 Python 3，无需联网：
 
 ```sh
-node --test tests/local-library.test.mjs
+node --test tests/*.test.mjs
 ```
 
 ## 免责声明
