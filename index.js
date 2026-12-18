@@ -242,17 +242,41 @@ export async function album({ id } = {}) {
       tracks,
     };
   }
+  const albumId = netease.numericId(id);
   try {
-    const data = await netease.api("/api/v1/album/detail", { id: String(id) });
-    const raw = data.album || {};
+    // eapi 下 /api/v1/album/<id> 只返回元信息，曲目为空；用搜索按专辑 id 过滤补齐。
+    const data = await netease.api(`/api/v1/album/${albumId}`, {}, { timeout: 12000 });
+    const info = data.album || {};
+    const name = String(info.name || "");
+    const artists = (info.artists || []).map((a) => ({
+      id: String(a.id || ""),
+      name: String(a.name || ""),
+    }));
+    const seen = new Set();
+    let tracks = (info.songs || [])
+      .map(trackFromSong)
+      .filter((track) => track && !seen.has(track.id) && seen.add(track.id));
+    if (!tracks.length && name) {
+      const keyword = [name, artists[0]?.name || ""].join(" ").trim();
+      const found = await netease.api(
+        "/api/cloudsearch/pc",
+        { s: keyword, type: 1, offset: 0, limit: 30 },
+        { timeout: 12000 },
+      );
+      tracks = (found.result?.songs || [])
+        .filter((row) => String(row.al?.id || "") === albumId)
+        .map(trackFromSong)
+        .filter((track) => track && !seen.has(track.id) && seen.add(track.id));
+    }
     return {
       album: {
-        id: String(raw.id || id),
-        name: String(raw.name || ""),
-        imageUrl: String(raw.picUrl || ""),
-        trackCount: Number(raw.size || raw.trackCount || 0),
+        id: albumId,
+        name,
+        artists,
+        imageUrl: String(info.picUrl || ""),
+        trackCount: Number(info.size || tracks.length || 0),
       },
-      tracks: (raw.songs || []).map(trackFromSong).filter(Boolean),
+      tracks,
     };
   } catch (error) {
     console.warn(`[unlock] album ${id}: ${error?.message || error}`);

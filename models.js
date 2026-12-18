@@ -10,7 +10,8 @@ const coverOf = (album) => {
 
 export function trackFromSong(song) {
   if (!song?.id) return null;
-  const album = song.album || {};
+  // 云搜索 / v3 详情用 al / ar / dt，旧接口用 album / artists / duration。
+  const album = song.album || song.al || {};
   const pic = coverOf(album);
   return {
     id: String(song.id),
@@ -41,5 +42,36 @@ export function playlistFromData(raw) {
     ...(raw.trackCount != null ? { trackCount: Number(raw.trackCount) } : {}),
     ...(raw.playCount != null ? { plays: Number(raw.playCount) } : {}),
     ...(tracks ? { tracks } : {}),
+  };
+}
+
+// 网易云专辑（搜索结果） -> 宿主 Album。
+export function albumFromData(raw) {
+  if (!raw?.id) return null;
+  const cover = raw.picUrl || raw.blurPicUrl || raw.coverImgUrl || "";
+  const list = Array.isArray(raw.artists) ? raw.artists : raw.artist ? [raw.artist] : [];
+  const out = {
+    id: String(raw.id),
+    name: String(raw.name || ""),
+    artists: artists(list),
+  };
+  if (cover) out.imageUrl = String(cover);
+  const count = Number(raw.size ?? raw.trackCount ?? 0);
+  if (count) out.trackCount = count;
+  if (raw.publishTime) {
+    const date = new Date(Number(raw.publishTime));
+    if (!Number.isNaN(date.getTime())) out.released = date.toISOString().slice(0, 10);
+  }
+  return out;
+}
+
+// 网易云歌手（搜索结果） -> 宿主 Artist。
+export function artistFromData(raw) {
+  if (!raw?.id) return null;
+  const pic = raw.picUrl || raw.img1v1Url || "";
+  return {
+    id: String(raw.id),
+    name: String(raw.name || ""),
+    ...(pic ? { imageUrl: String(pic) } : {}),
   };
 }

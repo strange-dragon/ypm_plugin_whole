@@ -1,4 +1,4 @@
-// 音源网关：网易云免费直链 → 酷我(移动/波点) → B站 → YT Music(yt-dlp)。
+// 换源链路：网易云免费直链 → 酷我(移动/波点) → B站 → YT Music(yt-dlp)。
 // 逐个解析候选地址 → 播放前探测 → 自动回退；带缓存、熔断、并发合并。
 import { probe } from "./core/probe.js";
 import { cachedStream, clearStream, recentFailure, rememberFailure, rememberStream } from "./core/cache.js";
@@ -83,7 +83,7 @@ async function resolveOnce({ track, quality = "high" } = {}) {
   const cached = cachedStream(trackId, requested);
   if (cached) {
     if (!verify || Date.now() - (cached.verifiedAt || cached.at) < VERIFY_FRESH_MS) return cached.stream;
-    if ((await probe(cached.stream.url, { timeout: 6000 })).ok) {
+    if ((await probe(cached.stream.url, { timeout: 6000, headers: cached.stream.headers })).ok) {
       rememberStream(trackId, requested, { ...cached, verifiedAt: Date.now() });
       return cached.stream;
     }
@@ -95,7 +95,7 @@ async function resolveOnce({ track, quality = "high" } = {}) {
   if (failed) throw unavailable("没有可用音源，请稍后重试", failed.reason ? [failed.reason] : []);
 
   const providers = orderedProviders();
-  if (!providers.length) throw unavailable("所有音源都被停用，请在插件设置里至少启用一个");
+  if (!providers.length) throw unavailable("没有可用音源");
 
   const attempts = [];
   for (const provider of providers) {
@@ -118,6 +118,7 @@ async function resolveOnce({ track, quality = "high" } = {}) {
       if (verify) {
         const verdict = await probe(found.url, {
           timeout: Math.max(2500, Math.min(6000, deadline - Date.now())),
+          headers: found.headers,
         });
         if (!verdict.ok) {
           health.recordFailure(provider.id, `probe ${verdict.reason || verdict.status || "failed"}`);

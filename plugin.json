@@ -1,7 +1,7 @@
 {
   "id": "purewhite.unlock",
-  "name": "全都听",
-  "version": "0.4.3",
+  "name": "云音桥",
+  "version": "0.4.4",
   "description": "一个音源同时听本地音乐与网易云：本地曲库自动复用播放器里的音乐文件夹，网易云支持扫码登录查看红心与歌单；会员、版权或变灰歌曲自动从网易云免费直链、酷我、B站、YouTube Music 换源播放，按歌名、歌手、时长严格匹配，不播翻唱和试听片段。",
   "author": "purewhite",
   "repository": "https://github.com/strange-dragon/ypm_plugin_whole",

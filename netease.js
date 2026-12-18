@@ -1,7 +1,7 @@
 // 网易云 eapi 客户端：eapi 加密参数。未登录走匿名，登录后自动带扫码登录保存的 Cookie。
 // eapi 客户端写法：搜索/详情/歌词/播放地址。
 import { t } from "./i18n.js";
-import { trackFromSong } from "./models.js";
+import { trackFromSong, albumFromData, artistFromData, playlistFromData } from "./models.js";
 
 const ORIGIN = "https://interfacepc.music.163.com";
 const KEY = "e82ckenh8dichen8";
@@ -124,25 +124,36 @@ export async function api(path, data = {}, { timeout = 15000, cookie: cookieOver
 
 // 搜索：kind = tracks / albums / artists / playlists，type 对应网易云搜索类型。
 const SEARCH_TYPE = { tracks: 1, albums: 10, artists: 100, playlists: 1000 };
+const SEARCH_COUNT = { tracks: "songCount", albums: "albumCount", artists: "artistCount", playlists: "playlistCount" };
 
 export async function search({ query, kind = "tracks", offset = 0, limit = 30 } = {}) {
   const keyword = String(query || "").trim();
   if (!keyword) return { tracks: [], more: false };
   const type = SEARCH_TYPE[kind] || 1;
-  const data = await api("/api/cloudsearch/pc", {
-    s: keyword,
-    type,
-    offset: Math.max(0, Number(offset) || 0),
-    limit: Math.min(60, Math.max(1, Number(limit) || 30)),
-    total: true,
-  });
+  const start = Math.max(0, Number(offset) || 0);
+  const size = Math.min(60, Math.max(1, Number(limit) || 30));
+  const data = await api("/api/cloudsearch/pc", { s: keyword, type, offset: start, limit: size, total: true });
   const result = data.result || {};
+  const total = Number(result[SEARCH_COUNT[kind]] || 0);
+  const done = (list, count) => ({
+    more: Boolean(result.hasMore) || start + list.length < count,
+    ...(count ? { total: count } : {}),
+  });
   if (kind === "tracks") {
-    const list = result.songs || [];
-    return {
-      tracks: list.map(trackFromSong).filter(Boolean),
-      more: Boolean(result.hasMore) || list.length >= 30,
-    };
+    const list = (result.songs || []).map(trackFromSong).filter(Boolean);
+    return { tracks: list, ...done(list, total) };
+  }
+  if (kind === "albums") {
+    const list = (result.albums || []).map(albumFromData).filter(Boolean);
+    return { albums: list, ...done(list, total) };
+  }
+  if (kind === "artists") {
+    const list = (result.artists || []).map(artistFromData).filter(Boolean);
+    return { artists: list, ...done(list, total) };
+  }
+  if (kind === "playlists") {
+    const list = (result.playlists || []).map(playlistFromData).filter(Boolean);
+    return { playlists: list, ...done(list, total) };
   }
   return { [kind]: [], more: false };
 }
@@ -171,7 +182,7 @@ export async function lyrics(id) {
 }
 
 // 播放地址：优先用网易云自身免费直链。
-// 返回 { url, blocked } —— blocked 表示 VIP/版权/试听，应交给音源网关。
+// 返回 { url, blocked } —— blocked 表示 VIP/版权/试听，应交给换源链路。
 export async function songUrl(id, quality = "high") {
   const songId = numericId(id);
   const br = quality === "lossless" ? 999000 : quality === "standard" ? 128000 : 320000;

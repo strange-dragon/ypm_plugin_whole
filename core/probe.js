@@ -27,13 +27,18 @@ function judge(response, via) {
   return { ok: true, status, type, length, ...(length ? {} : { weak: true }) };
 }
 
-export async function probe(rawUrl, { timeout = 6000 } = {}) {
+export async function probe(rawUrl, { timeout = 6000, headers } = {}) {
   const url = normalizeUrl(rawUrl);
   if (!url) return { ok: false, reason: "invalid-url", ms: 0 };
   const started = Date.now();
   let head = null;
   try {
-    head = await fetch(url, { method: "HEAD", redirect: "follow", signal: AbortSignal.timeout(timeout) });
+    head = await fetch(url, {
+      method: "HEAD",
+      ...(headers ? { headers } : {}),
+      redirect: "follow",
+      signal: AbortSignal.timeout(timeout),
+    });
   } catch (_) {
     head = null;
   }
@@ -42,7 +47,7 @@ export async function probe(rawUrl, { timeout = 6000 } = {}) {
     try {
       const response = await fetch(url, {
         method: "GET",
-        headers: { Range: "bytes=0-0" },
+        headers: { ...(headers || {}), Range: "bytes=0-0" },
         redirect: "follow",
         signal: AbortSignal.timeout(timeout),
       });
