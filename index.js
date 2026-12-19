@@ -38,11 +38,94 @@ async function nasPage(kind, offset, limit, query = "") {
   return nas().page({ kind, offset, limit, query });
 }
 
-async function nasDetail(kind, id) {
+function staleDetail() {
+  return Object.assign(new Error("local-detail-stale: 本地曲库已更新，请刷新详情后重试。"), { code: "local-detail-stale" });
+}
+
+function detailOptions(kind, args) {
+  const out = {};
+  for (const field of (kind === "album" ? ["track"] : ["track", "album"])) {
+    const max = field === "track" ? 500 : 200;
+    for (const [key, min, hi] of [
+      [field + "Offset", 0, Number.MAX_SAFE_INTEGER], [field + "Limit", 1, max],
+    ]) {
+      const value = args[key];
+      if (value === undefined) continue;
+      if (!Number.isSafeInteger(value) || value < min || value > hi) {
+        throw new Error("本地曲库分页参数无效。");
+      }
+      out[key] = value;
+    }
+  }
+  const revision = args.detailRevision;
+  if (revision !== undefined) {
+    if (typeof revision !== "string" || !revision || revision.length > 128) {
+      throw new Error("本地曲库分页版本无效。");
+    }
+    out.detailRevision = revision;
+  }
+  if ((out.trackOffset || out.albumOffset) && !out.detailRevision) throw staleDetail();
+  return out;
+}
+
+function desktopDetail(options) {
+  // Called after the final await; do not combine a newer index with an older revision.
+  const snapshot = local.detailSnapshot();
+  if (options.detailRevision && options.detailRevision !== snapshot.detailRevision) throw staleDetail();
+  return snapshot;
+}
+
+function detailWindow(rows, offset = 0, limit = rows.length) {
+  // An offset past the entire collection must not undergo unsafe integer addition.
+  return offset >= rows.length ? [] : rows.slice(offset, offset + limit);
+}
+
+// Older players have no continuation UI; put the warning in the existing visible introduction.
+function withDetailNotice(kind, detail, legacyCeiling = false) {
+  const entity = detail?.[kind];
+  if (!entity) return detail;
+  const notes = [];
+  const qualifier = detail.detailPaging ? "首批加载" : "仅显示";
+  const add = (items, total, more, limit, label) => {
+    if (!Array.isArray(items)) return;
+    if (Number.isSafeInteger(total) && total > items.length) {
+      notes.push(`${qualifier} ${items.length} / ${total} ${label}`);
+    } else if (more === true) {
+      notes.push(`仅显示前 ${items.length} ${label}`);
+    } else if (legacyCeiling && more !== false && items.length === limit && !Number.isSafeInteger(total)) {
+      notes.push(`当前最多显示 ${limit} ${label}；旧版宿主未提供完整数量`);
+    }
+  };
+  const total = detail.trackTotal ?? (kind === "album" && entity.trackCount > 0 ? entity.trackCount : undefined);
+  add(detail.tracks, total, detail.trackMore, 500, "首歌曲");
+  if (kind === "artist") add(detail.albums, detail.albumTotal, detail.albumMore, 200, "张专辑");
+  if (!notes.length) return detail;
+  return { ...detail, [kind]: { ...entity, description: [entity.description, ...notes].filter(Boolean).join("\n") } };
+}
+
+async function nasDetail(kind, id, options = {}) {
   if (!await available()) {
     throw Object.assign(new Error("请在 webMusic 插件设置中开启「读取 NAS 本地曲库」。"), { code: "setup" });
   }
-  return nas()[kind](id);
+  const paged = Object.keys(options).length > 0;
+  const detail = paged ? await nas()[kind](id, options) : await nas()[kind](id);
+  // An older host may ignore the extra object and return its first page.
+  if (options.detailRevision && detail?.detailRevision !== options.detailRevision) throw staleDetail();
+  if ((kind !== "album" && kind !== "artist") || !detail) return detail;
+  // The plugin alone makes this capability promise. A host's revision or an
+  // injected/raw marker is not sufficient for the player to show continuation.
+  const { detailPaging: _ignored, ...response } = detail;
+  const revision = response.detailRevision;
+  const canPage = typeof revision === "string" && revision.length > 0 && revision.length <= 128 &&
+    Number.isSafeInteger(response.trackTotal) && response.trackTotal >= 0 && typeof response.trackMore === "boolean" &&
+    (kind === "album" || (Number.isSafeInteger(response.albumTotal) && response.albumTotal >= 0 &&
+      typeof response.albumMore === "boolean"));
+  if (options.detailRevision && !canPage) throw staleDetail();
+  if (canPage) {
+    const capable = { ...response, detailPaging: true };
+    return paged ? capable : withDetailNotice(kind, capable);
+  }
+  return withDetailNotice(kind, response, true);
 }
 const NET_TTL = 5 * 60 * 1000;
 let netCache = { at: 0, uid: "", playlists: [], likedIds: [] };
@@ -250,17 +333,24 @@ export async function playlist({ id } = {}) {
   return detail;
 }
 
-export async function album({ id } = {}) {
+export async function album({ id, ...args } = {}) {
   // 本地专辑同时识别新版身份与无歧义的旧名称 ID。
   const prefix = "local-album:";
   if (String(id || "").startsWith(prefix)) {
-    if (nas()) return nasDetail("album", id);
+    const options = detailOptions("album", args);
+    if (nas()) return nasDetail("album", id, options);
     const name = String(id).slice(prefix.length);
-    const list = await local.scanForDisplay();
+    // Don't start a scan for a continuation; reuse the exact committed generation.
+    if (!options.detailRevision) await local.scanForDisplay();
+    const { rows: list, detailRevision } = desktopDetail(options);
     const rows = local.rowsForAlbum(list, String(id));
+    const selected = detailWindow(rows, options.trackOffset, options.trackLimit);
     return {
       album: localAlbums(rows)[0] || { id: String(id), name, trackCount: 0 },
-      tracks: rows.map(local.toTrack),
+      tracks: selected.map(local.toTrack),
+      trackTotal: rows.length,
+      trackMore: rows.length > (options.trackOffset || 0) + selected.length,
+      ...(detailRevision ? { detailRevision, detailPaging: true } : {}),
     };
   }
   const albumId = netease.numericId(id);
@@ -308,18 +398,30 @@ export async function album({ id } = {}) {
   }
 }
 
-export async function artist({ id } = {}) {
+export async function artist({ id, ...args } = {}) {
   const prefix = "local-artist:";
   if (String(id || "").startsWith(prefix)) {
-    if (nas()) return nasDetail("artist", id);
+    const options = detailOptions("artist", args);
+    if (nas()) return nasDetail("artist", id, options);
     const name = String(id).slice(prefix.length);
-    const rows = (await local.scanForDisplay()).filter((row) => (row.artists || []).includes(name));
-    return {
+    if (!options.detailRevision) await local.scanForDisplay();
+    const { rows: list, detailRevision } = desktopDetail(options);
+    const rows = list.filter((row) => (row.artists || []).includes(name));
+    const albums = localAlbums(rows);
+    const trackRows = detailWindow(rows, options.trackOffset, options.trackLimit ?? 500);
+    const albumRows = detailWindow(albums, options.albumOffset, options.albumLimit ?? 200);
+    const detail = {
       artist: { id: String(id), name },
-      tracks: rows.slice(0, 500).map(local.toTrack),
-      albums: localAlbums(rows).slice(0, 200),
+      tracks: trackRows.map(local.toTrack),
+      trackTotal: rows.length,
+      trackMore: rows.length > (options.trackOffset || 0) + trackRows.length,
+      albums: albumRows,
+      albumTotal: albums.length,
+      albumMore: albums.length > (options.albumOffset || 0) + albumRows.length,
       related: [],
+      ...(detailRevision ? { detailRevision, detailPaging: true } : {}),
     };
+    return Object.keys(options).length ? detail : withDetailNotice("artist", detail);
   }
   const artistId = netease.numericId(id);
   const data = await netease.api(`/api/v1/artist/${artistId}`, {}, { timeout: 12000 });

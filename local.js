@@ -7,6 +7,9 @@ const SCAN = () => `${String(host.dir).replace(/\/+$/, "")}/helper/scan.py`;
 const SERVE = () => `${String(host.dir).replace(/\/+$/, "")}/helper/serve.py`;
 
 let tracks = null;        // 扫描结果（含 path 的原始数据）
+// Process-local epoch plus each atomically committed library snapshot.
+const detailEpoch = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+let detailGeneration = 0;
 let tracksAt = 0;         // 扫描时间戳
 let server = null;        // { proc, port, token, base }
 let serverTask = null;    // 启动中的 Promise，避免并发重复启动
@@ -101,6 +104,7 @@ async function scanNow() {
       const id = albumId(row);
       if (id && row.cover && !albumArt.has(id)) albumArt.set(id, row);
     }
+    detailGeneration++;
     tracksAt = Date.now();
     helperError = roots.length ? "" : "没有可用的音乐文件夹，请在播放器设置中添加本地音乐目录。";
     console.info(`[unlock] local scan: ${out.length} tracks from ${roots.length} folders`);
@@ -120,6 +124,11 @@ async function scanNow() {
     if (timer !== undefined) clearTimeout(timer);
     if (deadline !== undefined) clearTimeout(deadline);
   }
+}
+
+export function detailSnapshot() {
+  return { rows: tracks || [], detailRevision: detailGeneration
+    ? `desktop-${detailEpoch}-${detailGeneration}` : "" };
 }
 
 export function cachedTracks() {
