@@ -13,7 +13,7 @@ import struct
 import hashlib
 
 from music_folders import host_music_folders
-from artwork import find_artwork, AUDIO_EXTENSIONS
+from artwork import find_artwork, AUDIO_EXTENSIONS, _NAMES, _EXTS
 
 
 
@@ -361,17 +361,53 @@ def read_tags(path):
                 info.update(parse_ogg(f.read(1024 * 512)))
     except Exception as e:
         print(f"# skip read {path}: {e}", file=sys.stderr)
+        info["_tagReadError"] = True
     return info
 
 
-def scan_roots(roots, emit):
+def stat_signature(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def cover_signature(folder, names, real_root):
+    result = []
+    for stem in _NAMES:
+        for extension in _EXTS:
+            name = names.get(stem + extension)
+            if name:
+                try:
+                    path = os.path.realpath(os.path.join(folder, name))
+                    if os.path.commonpath((real_root, path)) == real_root:
+                        result.append((name, path, stat_signature(os.stat(path))))
+                except (OSError, ValueError):
+                    result.append((name, None))
+    return result
+
+
+def scan_roots(roots, emit, lookup=None):
     count = 0
     seen_paths = set()
+    pending = []
+
+    def flush():
+        if not pending:
+            return
+        hits = lookup([[key, signature] for key, signature, _ in pending]) if lookup else []
+        for i, (key, signature, build) in enumerate(pending):
+            if i in hits:
+                emit({"reuse": key, "signature": signature})
+            else:
+                row = build()
+                if lookup and not row.pop("_tagReadError", False):
+                    row["signature"] = signature
+                emit(row)
+        pending.clear()
     for root_index, root in enumerate(roots):
         real_root = os.path.realpath(root)
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             images = {name.casefold(): name for name in filenames}
+            covers = cover_signature(dirpath, images, real_root) if lookup else []
             for filename in sorted(filenames):
                 if filename.startswith("."):
                     continue
@@ -390,29 +426,44 @@ def scan_roots(roots, emit):
                 seen_paths.add(real)
                 rel = os.path.relpath(full, root)
                 key = hashlib.md5(os.fsencode(full)).hexdigest()
-                tags = read_tags(full)
-                art = find_artwork(full, root, probe=True, adjacent=images)
-                fname_title, fname_artists = name_from_filename(filename)
-                title = clean(tags.get("title")) or fname_title
-                artists = split_artists(tags.get("artist")) or fname_artists
-                album = clean(tags.get("album"))
-                duration = int(tags.get("duration_ms") or 0)
-                item = {
-                    "key": key,
-                    "path": full,
-                    "root": root_index,
-                    "rel": rel,
-                    "name": title,
-                    "artists": artists,
-                    "album": album,
-                    "albumArtist": clean(tags.get("album_artist")),
-                    "duration": duration,
-                    "size": stat.st_size,
-                    "year": clean(tags.get("year"))[:4],
-                    **({"cover": str(art[2])} if art else {}),
-                }
-                emit(item)
+                def build(full=full, root=root, root_index=root_index, rel=rel,
+                          key=key, filename=filename, stat=stat, images=images):
+                    tags = read_tags(full)
+                    art = find_artwork(full, root, probe=True, adjacent=images)
+                    fname_title, fname_artists = name_from_filename(filename)
+                    title = clean(tags.get("title")) or fname_title
+                    artists = split_artists(tags.get("artist")) or fname_artists
+                    album = clean(tags.get("album"))
+                    duration = int(tags.get("duration_ms") or 0)
+                    item = {
+                        "key": key,
+                        "path": full,
+                        "root": root_index,
+                        "rel": rel,
+                        "name": title,
+                        "artists": artists,
+                        "album": album,
+                        "albumArtist": clean(tags.get("album_artist")),
+                        "duration": duration,
+                        "size": stat.st_size,
+                        "year": clean(tags.get("year"))[:4],
+                        **({"cover": str(art[2])} if art else {}),
+                    }
+                    if lookup and tags.get("_tagReadError"):
+                        item["_tagReadError"] = True
+                    return item
+                if lookup:
+                    # Path alone cannot identify an edited file or a newly selected root.
+                    signature = hashlib.sha256(json.dumps(
+                        [root, root_index, real, stat_signature(stat), covers]
+                    ).encode("ascii")).hexdigest()
+                    pending.append((key, signature, build))
+                    if len(pending) == 32:
+                        flush()
+                else:
+                    emit(build())
                 count += 1
+    flush()
     return count
 
 
@@ -420,6 +471,10 @@ def main():
     args = sys.argv[1:]
     framed = bool(args and args[0] == "--framed")
     if framed:
+        args.pop(0)
+
+    reuse = framed and bool(args and args[0] == "--reuse")
+    if reuse:
         args.pop(0)
 
     def write(row):
@@ -458,7 +513,14 @@ def main():
             frame({"tracks": batch})
             batch.clear()
 
-    count = scan_roots(roots, emit)
+    def lookup(batch):
+        write({"cacheCheck": batch})
+        response = sys.stdin.readline().strip()
+        if len(response) != len(batch) or any(bit not in "01" for bit in response):
+            sys.exit("本地音乐扫描缓存协议异常")
+        return {index for index, bit in enumerate(response) if bit == "1"}
+
+    count = scan_roots(roots, emit, lookup if reuse else None)
     if batch:
         frame({"tracks": batch})
     done = {"__done__": True, "count": count, "folders": roots}

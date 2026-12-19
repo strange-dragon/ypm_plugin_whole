@@ -18,6 +18,7 @@ let helperError = "";     // 最近一次 helper 错误（展示给用户）
 let folders = [];
 let scanTask = null;
 let albumArt = new Map();
+let scanCache = new Map();
 
 const SCAN_TTL = 3 * 60 * 1000;
 const SCAN_STALL = 24000;
@@ -46,12 +47,13 @@ function stopServer() {
 export async function scan({ force = false } = {}) {
   if (scanTask) return scanTask;
   if (!force && tracks && Date.now() - tracksAt < SCAN_TTL) return tracks;
-  scanTask = scanNow().finally(() => { scanTask = null; });
+  scanTask = scanNow(force).finally(() => { scanTask = null; });
   return scanTask;
 }
 
-async function scanNow() {
-  const args = [SCAN(), "--framed", "--auto"];
+async function scanNow(force) {
+  const args = [SCAN(), "--framed", "--reuse", "--auto"];
+  const prior = force ? new Map() : scanCache;
   if (host.dataDir) args.push("--host-data-dir", String(host.dataDir));
   let proc;
   let timer;
@@ -71,6 +73,7 @@ async function scanNow() {
     });
     const scanOutput = async () => {
       const out = [];
+      const nextCache = new Map();
       for (;;) {
         const line = await proc.readLine();
         if (closed || line == null) throw new Error("扫描程序提前退出");
@@ -80,18 +83,32 @@ async function scanNow() {
             throw new Error("本地曲库扫描结果不完整");
           }
           proc.closeStdin(); // 结果已完整送达，结束 helper。
-          return { out, roots: row.folders };
+          return { out, roots: row.folders, nextCache };
+        }
+        if (Array.isArray(row.cacheCheck)) {
+          proc.write(row.cacheCheck.map(([key, signature]) =>
+            prior.get(key)?.signature === signature ? "1" : "0").join("") + "\n");
+          continue;
         }
         if (!Array.isArray(row.tracks)) throw new Error("本地曲库扫描协议异常");
         const before = out.length;
         for (const track of row.tracks) {
-          if (track?.key && track.path) out.push(track);
+          const entry = track?.reuse ? prior.get(track.reuse) : track;
+          if (track?.reuse && entry?.signature !== track.signature) {
+            throw new Error("本地曲库缓存版本不一致");
+          }
+          if (entry?.key && entry.path) {
+            if (entry.signature && nextCache.size < 10000
+              && (track.reuse || JSON.stringify(entry).length <= 4096)) nextCache.set(entry.key, entry);
+            const { signature, ...item } = entry;
+            out.push(item);
+          }
         }
         if (out.length > before) armStall();
         proc.write("next\n");
       }
     };
-    const { out, roots } = await Promise.race([
+    const { out, roots, nextCache } = await Promise.race([
       scanOutput(),
       timeout,
     ]);
@@ -99,6 +116,7 @@ async function scanNow() {
     folders = roots;
     inferAlbumArtists(out);
     tracks = out;
+    scanCache = nextCache;
     albumArt = new Map();
     for (const row of out) {
       const id = albumId(row);
