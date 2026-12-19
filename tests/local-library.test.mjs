@@ -26,8 +26,8 @@ writeFileSync(join(oldApp, "prefs.json"), JSON.stringify({ musicFolders: [legacy
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "base64",
 );
-function taggedMp3(title, artist, album, picture = false) {
-  const frames = Object.entries({ TIT2: title, TPE1: artist, TALB: album }).map(([tag, value]) => {
+function taggedMp3(title, artist, album, picture = false, albumArtist = "") {
+  const frames = Object.entries({ TIT2: title, TPE1: artist, TALB: album, ...(albumArtist ? { TPE2: albumArtist } : {}) }).map(([tag, value]) => {
     const text = Buffer.concat([Buffer.from([3]), Buffer.from(value, "utf8")]);
     const header = Buffer.alloc(10);
     header.write(tag);
@@ -60,7 +60,7 @@ function taggedM4a() {
     atom("moov", atom("udta", atom("meta", Buffer.concat([
       Buffer.alloc(4),
       atom("ilst", Buffer.concat([
-        tag("©nam", "轨道"), tag("©alb", "尾部专辑"),
+        tag("©nam", "轨道"), tag("©alb", "尾部专辑"), tag("aART", "M4A 专辑艺人"),
         atom("covr", atom("data", Buffer.concat([Buffer.alloc(8), png]))),
       ]))
     ])))),
@@ -76,7 +76,7 @@ function taggedFlac() {
   const block = (type, body) => Buffer.concat([
     Buffer.from([type]), num(body.length).subarray(1), body,
   ]);
-  const tags = ["TITLE=无损曲目", "ARTIST=测试艺人", "ALBUM=FLAC 专辑"].map(x => Buffer.from(x));
+  const tags = ["TITLE=无损曲目", "ARTIST=测试艺人", "ALBUM=FLAC 专辑", "ALBUMARTIST=FLAC 专辑艺人"].map(x => Buffer.from(x));
   const metadata = Buffer.concat([num(0, true), num(tags.length, true), ...tags.flatMap(x => [num(x.length, true), x])]);
   const picture = Buffer.concat([
     num(3), num(9), Buffer.from("image/png"), num(0),
@@ -94,6 +94,15 @@ writeFileSync(join(legacyMusic, "错误目录.mp3"), taggedMp3("错误目录", "
 writeFileSync(join(otherMusic, "不同曲目.mp3"), taggedMp3("不同曲目", "不同歌手", "新专辑"));
 writeFileSync(join(otherMusic, "Folder.PNG"), png);
 for (let n = 1; n <= 70; n++) writeFileSync(join(music, `test-${n}.mp3`), taggedMp3(`Test Track ${n}`, "Tester", "Fixtures"));
+
+const collectionA = join(music, "collection-a");
+const collectionB = join(music, "collection-b");
+mkdirSync(join(collectionA, "Disc 2"), { recursive: true });
+mkdirSync(collectionB);
+writeFileSync(join(collectionA, "one.mp3"), taggedMp3("合辑第一首", "主唱甲", "同名专辑", true, "合辑甲"));
+writeFileSync(join(collectionA, "Disc 2", "two.mp3"), taggedMp3("合辑第二首", "主唱乙", "同名专辑"));
+writeFileSync(join(collectionB, "one.mp3"), taggedMp3("另一张专辑的曲目", "主唱甲", "同名专辑", false, "艺人乙"));
+writeFileSync(join(collectionB, "untagged.mp3"), taggedMp3("没填专辑名", "主唱甲", ""));
 
 const storage = new Map();
 const children = new Set();
@@ -156,7 +165,7 @@ test("desktop plugin entry: cold search, shared scan, tracks/albums, Range, resc
     plugin.library({ kind: "albums" }),
   ]);
   assert.equal(counts.scan, 1);
-  assert.equal(result.tracks.length, 73);
+  assert.equal(result.tracks.length, 77);
   assert.equal(found.tracks.length, 1);
   const track = found.tracks[0];
   assert.equal(track.name, "晴天");
@@ -179,14 +188,29 @@ test("desktop plugin entry: cold search, shared scan, tracks/albums, Range, resc
   assert.equal(album.imageUrl, track.album.imageUrl);
   const m4a = grouped.albums.find(item => item.name === "尾部专辑");
   assert.equal(m4a.trackCount, 1);
+  assert.equal(m4a.artists[0].name, "M4A 专辑艺人");
   assert.deepEqual(Buffer.from(await (await fetch(m4a.imageUrl)).arrayBuffer()), png);
   const flac = grouped.albums.find(item => item.name === "FLAC 专辑");
   assert.equal(flac.trackCount, 1);
+  assert.equal(flac.artists[0].name, "FLAC 专辑艺人");
   assert.deepEqual(Buffer.from(await (await fetch(flac.imageUrl)).arrayBuffer()), png);
   const searchAlbum = await plugin.search({ query: "叶惠", kind: "albums" });
   assert.equal(searchAlbum.albums[0].id, album.id);
   const detail = await plugin.album({ id: album.id });
   assert.equal(detail.tracks[0].id, track.id);
+  assert.equal((await plugin.album({ id: "local-album:叶惠美" })).tracks[0].id, track.id);
+  assert.equal((await plugin.album({ id: "local-album:同名专辑" })).tracks.length, 0);
+  assert.equal((await plugin.album({ id: "local-album:未知专辑" })).tracks.length, 0);
+  const namesakes = grouped.albums.filter(x => x.name === "同名专辑");
+  assert.equal(namesakes.length, 2);
+  const first = namesakes.find(x => x.artists[0].name === "合辑甲");
+  const second = namesakes.find(x => x.artists[0].name === "艺人乙");
+  assert.notEqual(first.id, second.id);
+  assert.deepEqual((await plugin.album({ id: first.id })).tracks.map(x => x.name).sort(), ["合辑第一首", "合辑第二首"]);
+  assert.deepEqual((await plugin.album({ id: second.id })).tracks.map(x => x.name), ["另一张专辑的曲目"]);
+  assert.equal(second.imageUrl, "");
+  assert.equal(result.tracks.find(x => x.name === "另一张专辑的曲目").album.imageUrl, undefined);
+  assert.ok(first.imageUrl);
   const stream = await plugin.stream({ id: track.id });
   const response = await fetch(stream.url, { headers: { Range: "bytes=0-7" } });
   assert.equal(response.status, 206);
@@ -202,11 +226,11 @@ test("desktop plugin entry: cold search, shared scan, tracks/albums, Range, resc
   // Failure must keep the previous track results, expose the error, and not mark the scan cached.
   refuse = true;
   assert.match((await plugin.menuAction({ id: "rescan" })).toast, /无法启动 Python 3/);
-  assert.equal(local.cachedTracks().length, 73);
+  assert.equal(local.cachedTracks().length, 77);
   refuse = false;
   writeFileSync(prefs, "{not-json");
   assert.match((await plugin.menuAction({ id: "rescan" })).toast, /扫描失败/);
-  assert.equal(local.cachedTracks().length, 73);
+  assert.equal(local.cachedTracks().length, 77);
   writeFileSync(prefs, JSON.stringify({ musicFolders: [otherMusic] }));
   assert.match((await plugin.menuAction({ id: "rescan" })).toast, /共 1 首/);
   assert.equal(counts.invalidate, 1);

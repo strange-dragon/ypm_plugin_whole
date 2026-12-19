@@ -17,6 +17,8 @@ let scanTask = null;
 let albumArt = new Map();
 
 const SCAN_TTL = 3 * 60 * 1000;
+const SCAN_STALL = 24000;
+const SCAN_LIMIT = 5 * 60 * 1000;
 
 // 本地音乐直接复用播放器配置：scan.py --auto 读取播放器的 musicFolders（未设置时用 ~/Music、~/Documents/Music）。
 export function enabled() {
@@ -50,13 +52,25 @@ async function scanNow() {
   if (host.dataDir) args.push("--host-data-dir", String(host.dataDir));
   let proc;
   let timer;
+  let deadline;
+  let closed = false;
   try {
     proc = host.spawn("python3", args);
+    let armStall;
+    const timeout = new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("扫描超过总时限")), SCAN_LIMIT);
+      const stalled = () => reject(new Error("扫描长时间没有进展"));
+      armStall = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = setTimeout(stalled, SCAN_STALL);
+      };
+      armStall();
+    });
     const scanOutput = async () => {
       const out = [];
       for (;;) {
         const line = await proc.readLine();
-        if (line == null) throw new Error("扫描程序提前退出");
+        if (closed || line == null) throw new Error("扫描程序提前退出");
         const row = JSON.parse(line);
         if (row.__done__) {
           if (row.count !== out.length || !Array.isArray(row.folders)) {
@@ -66,24 +80,26 @@ async function scanNow() {
           return { out, roots: row.folders };
         }
         if (!Array.isArray(row.tracks)) throw new Error("本地曲库扫描协议异常");
+        const before = out.length;
         for (const track of row.tracks) {
           if (track?.key && track.path) out.push(track);
         }
+        if (out.length > before) armStall();
         proc.write("next\n");
       }
     };
     const { out, roots } = await Promise.race([
       scanOutput(),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("扫描超时")), 24000);
-      }),
+      timeout,
     ]);
     if (JSON.stringify(folders) !== JSON.stringify(roots)) stopServer();
     folders = roots;
+    inferAlbumArtists(out);
     tracks = out;
     albumArt = new Map();
     for (const row of out) {
-      if (row.album && row.cover && !albumArt.has(row.album)) albumArt.set(row.album, row);
+      const id = albumId(row);
+      if (id && row.cover && !albumArt.has(id)) albumArt.set(id, row);
     }
     tracksAt = Date.now();
     helperError = roots.length ? "" : "没有可用的音乐文件夹，请在播放器设置中添加本地音乐目录。";
@@ -100,7 +116,9 @@ async function scanNow() {
     try { proc?.kill(); } catch (_) {}
     return tracks || [];
   } finally {
+    closed = true;
     if (timer !== undefined) clearTimeout(timer);
+    if (deadline !== undefined) clearTimeout(deadline);
   }
 }
 
@@ -177,8 +195,64 @@ export async function scanForDisplay() {
   return list;
 }
 
+const ALBUM_PREFIX = "local-album:";
+const ALBUM_V2 = ALBUM_PREFIX + "v2:";
+const foldAlbumText = (value) => String(value || "").trim().toLowerCase();
+
+function inferAlbumArtists(rows) {
+  const folders = new Map();
+  for (const row of rows) {
+    row.albumArtist = String(row.albumArtist || "").trim();
+    if (!foldAlbumText(row.album)) continue;
+    const parts = String(row.path || "").split(host.platform === "windows" ? /[\\/]/ : "/");
+    parts.pop();
+    if (/^(?:cd|disc|disk)[ _.-]*[0-9]+$/i.test(parts.at(-1) || "")) parts.pop();
+    const key = JSON.stringify([parts, foldAlbumText(row.album)]);
+    if (!folders.has(key)) folders.set(key, []);
+    folders.get(key).push(row);
+  }
+  for (const tracks of folders.values()) {
+    const tagged = new Map();
+    const votes = new Map();
+    for (const row of tracks) {
+      if (row.albumArtist) tagged.set(foldAlbumText(row.albumArtist), row.albumArtist);
+      else if (row.artists?.[0]) {
+        const artist = row.artists[0];
+        votes.set(artist, (votes.get(artist) || 0) + 1);
+      }
+    }
+    let best = "";
+    let total = 0;
+    for (const [artist, votesForArtist] of votes) {
+      if (votesForArtist > total) { best = artist; total = votesForArtist; }
+    }
+    const inferred = tagged.size === 1 ? tagged.values().next().value : best;
+    for (const row of tracks) {
+      if (!row.albumArtist) row.albumArtist = inferred;
+    }
+  }
+}
+
+export function albumId(row) {
+  if (!foldAlbumText(row.album)) return "";
+  return ALBUM_V2 + encodeURIComponent(JSON.stringify([
+    foldAlbumText(row.albumArtist),
+    foldAlbumText(row.album),
+  ]));
+}
+
+export function rowsForAlbum(rows, requestedId) {
+  if (requestedId.startsWith(ALBUM_V2)) {
+    return rows.filter((row) => albumId(row) === requestedId);
+  }
+  const name = requestedId.slice(ALBUM_PREFIX.length);
+  const matches = rows.filter((row) => row.album && foldAlbumText(row.album) === foldAlbumText(name));
+  const ids = new Set(matches.map(albumId));
+  return ids.size === 1 ? matches : [];
+}
+
 export function coverUrl(row, albumOnly = false) {
-  const selected = !albumOnly && row.cover ? row : albumArt.get(row.album);
+  const selected = !albumOnly && row.cover ? row : albumArt.get(albumId(row));
   if (!server || !selected?.cover || !selected.rel) return "";
   const segments = String(selected.rel).split(host.platform === "windows" ? /[\/\\]/ : "/");
   const path = segments.map((segment) => encodeURIComponent(segment)).join("/");
@@ -196,7 +270,7 @@ export function toTrack(row) {
     name: String(row.name || "未命名"),
     artists,
     album: {
-      id: `local-album:${album}`,
+      id: albumId(row),
       name: album,
       ...(imageUrl ? { imageUrl } : {}),
     },

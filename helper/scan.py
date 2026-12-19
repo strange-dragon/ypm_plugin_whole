@@ -74,6 +74,8 @@ def parse_id3v2(data):
                 out["title"] = decode_bytes(content[1:], content[0] if content else 0)
             elif fid in ("TPE1", "TP1"):
                 out["artist"] = decode_bytes(content[1:], content[0] if content else 0)
+            elif fid in ("TPE2", "TP2"):
+                out["album_artist"] = decode_bytes(content[1:], content[0] if content else 0)
             elif fid in ("TALB", "TAL"):
                 out["album"] = decode_bytes(content[1:], content[0] if content else 0)
             elif fid in ("TYER", "TDRC", "TYE"):
@@ -170,7 +172,8 @@ def parse_flac(data):
             elif block_type == 4:
                 tags = parse_vorbis_comment(block)
                 out["title"] = tags.get("title", "")
-                out["artist"] = tags.get("artist") or tags.get("album artist", "")
+                out["artist"] = tags.get("artist") or tags.get("albumartist") or tags.get("album artist", "")
+                out["album_artist"] = tags.get("albumartist") or tags.get("album artist", "")
                 out["album"] = tags.get("album", "")
                 out["year"] = tags.get("date", "")[:4]
             if is_last:
@@ -198,12 +201,14 @@ def parse_ogg(data):
             if body.startswith(b"\x01vorbis"):
                 tags = parse_vorbis_comment(body[7:])
                 out.update({k: v for k, v in tags.items() if k in ("title", "artist", "album", "year")})
+                out["album_artist"] = tags.get("albumartist") or tags.get("album artist", "")
                 break
             if body.startswith(b"OpusHead"):
                 out.setdefault("codec", "opus")
             if body.startswith(b"OpusTags"):
                 tags = parse_vorbis_comment(body[8:])
                 out.update({k: v for k, v in tags.items() if k in ("title", "artist", "album", "year")})
+                out["album_artist"] = tags.get("albumartist") or tags.get("album artist", "")
                 break
             pos = body_start + body_len
     except Exception:
@@ -242,7 +247,7 @@ def parse_m4a(data):
     out = {}
     try:
         found = {}
-        atom_walk(data, 0, len(data), {"mvhd", "©nam", "©ART", "©alb", "©day", "nam", "ART", "alb", "day"}, found)
+        atom_walk(data, 0, len(data), {"mvhd", "©nam", "©ART", "©alb", "©day", "aART", "nam", "ART", "alb", "day"}, found)
         mvhd = found.get("mvhd")
         if mvhd and len(mvhd) >= 20:
             version = mvhd[0]
@@ -255,7 +260,7 @@ def parse_m4a(data):
             if timescale and duration:
                 out["duration_ms"] = int(duration * 1000 / timescale)
         mapping = {"title": ("©nam", "nam"), "artist": ("©ART", "ART"),
-                   "album": ("©alb", "alb"), "year": ("©day", "day")}
+                   "album": ("©alb", "alb"), "album_artist": ("aART", "aART"), "year": ("©day", "day")}
         for key, names in mapping.items():
             atom = found.get(names[0]) or found.get(names[1])
             if not atom:
@@ -400,6 +405,7 @@ def scan_roots(roots, emit):
                     "name": title,
                     "artists": artists,
                     "album": album,
+                    "albumArtist": clean(tags.get("album_artist")),
                     "duration": duration,
                     "size": stat.st_size,
                     "year": clean(tags.get("year"))[:4],

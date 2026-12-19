@@ -67,15 +67,17 @@ function localAlbums(list) {
   const groups = new Map();
   for (const row of list) {
     const name = local.albumName(row);
-    const item = groups.get(name) || {
-      id: `local-album:${name}`,
+    const id = local.albumId(row);
+    if (!id) continue;
+    const item = groups.get(id) || {
+      id,
       name,
-      artists: row.artists?.slice(0, 1).map((n) => ({ id: `local-artist:${n}`, name: n })) || [],
+      artists: row.albumArtist ? [{ id: `local-artist:${row.albumArtist}`, name: row.albumArtist }] : [],
       imageUrl: local.coverUrl(row, true),
       trackCount: 0,
     };
     item.trackCount += 1;
-    groups.set(name, item);
+    groups.set(id, item);
   }
   return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
 }
@@ -249,13 +251,13 @@ export async function playlist({ id } = {}) {
 }
 
 export async function album({ id } = {}) {
-  // 本地专辑：id 形如 local-album:<名字>
+  // 本地专辑同时识别新版身份与无歧义的旧名称 ID。
   const prefix = "local-album:";
   if (String(id || "").startsWith(prefix)) {
     if (nas()) return nasDetail("album", id);
     const name = String(id).slice(prefix.length);
     const list = await local.scanForDisplay();
-    const rows = list.filter((row) => local.albumName(row) === name);
+    const rows = local.rowsForAlbum(list, String(id));
     return {
       album: localAlbums(rows)[0] || { id: String(id), name, trackCount: 0 },
       tracks: rows.map(local.toTrack),
