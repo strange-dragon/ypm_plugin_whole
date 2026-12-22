@@ -272,6 +272,163 @@ function localArtists(list) {
   return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
 }
 
+function signedIn() {
+  const user = currentSession();
+  if (!user) throw Object.assign(new Error("请先登录网易云音乐"), { code: "signIn" });
+  return user;
+}
+
+function cloudId(value) {
+  const id = String(value ?? "");
+  if (!/^[1-9]\d*$/.test(id)) throw new Error("此操作仅支持网易云内容");
+  return id;
+}
+
+function checkSession(user) {
+  if (user !== currentSession()) throw new Error("网易云账号已切换，请重新打开页面");
+}
+
+export async function hotSearches() {
+  const result = await netease.api("/api/hotsearchlist/get");
+  const seen = new Set();
+  const terms = [];
+  for (const item of result.data || []) {
+    const word = String(item?.searchWord || "").trim();
+    if (!word || seen.has(word)) continue;
+    seen.add(word);
+    terms.push({ word, hint: String(item.content || "").trim() });
+  }
+  return terms;
+}
+
+async function changeSubscription(kind, id, on) {
+  const user = signedIn();
+  id = cloudId(id);
+  if (typeof on !== "boolean") throw new Error("收藏状态无效");
+  const verb = kind === "playlist" ? "subscribe" : "sub";
+  const body = kind === "artist" ? { artistId: id, artistIds: `[${id}]` } : { id };
+  await netease.api(`/api/${kind}/${on ? verb : "un" + verb}`, body);
+  checkSession(user);
+  if (kind === "playlist") delete user.lists;
+  host.cache?.invalidate([`${kind}/${id}`, `library/${kind}s`]);
+}
+
+export async function saveAlbum({ id, on }) {
+  return changeSubscription("album", id, on);
+}
+
+export async function followArtist({ id, on }) {
+  return changeSubscription("artist", id, on);
+}
+
+export async function savePlaylist({ id, on }) {
+  return changeSubscription("playlist", id, on);
+}
+
+async function subscriptions(kind, offset, limit) {
+  const user = currentSession();
+  if (!user) return { [kind]: [], more: false };
+  const albums = kind === "albums";
+  const result = await netease.api(albums ? "/api/album/sublist" : "/api/artist/sublist",
+    { offset, limit, total: true });
+  checkSession(user);
+  if (!Array.isArray(result.data)) throw new Error("网易云收藏列表无效");
+  const rows = result.data.map(item => {
+    if (albums) {
+      const album = albumFromData(item);
+      return album && { ...album, saved: true };
+    }
+    const artist = artistFromData(item);
+    return artist && { ...artist, following: true };
+  }).filter(Boolean);
+  const more = result.hasMore ?? result.more ??
+    (result.count != null ? offset + rows.length < Number(result.count) : rows.length === limit);
+  return { [kind]: rows, more: rows.length > 0 && !!more };
+}
+
+export async function savedAlbums({ offset = 0 } = {}) {
+  return subscriptions("albums", offset, 100);
+}
+
+async function collectionPage(kind, start) {
+  const size = 100;
+  let page;
+  if (nas()) {
+    page = await nasPage(kind, start, size);
+  } else {
+    const list = await local.scanForDisplay();
+    const rows = kind === "albums" ? localAlbums(list) : localArtists(list);
+    page = { [kind]: rows.slice(start, start + size), total: rows.length, more: start + size < rows.length };
+  }
+  if (!currentSession() || page.more) return page;
+  const localRows = page[kind] || [];
+  if (localRows.length === size) return { [kind]: localRows, more: true };
+  const offset = Math.max(0, start - page.total);
+  try {
+    const remote = await subscriptions(kind, offset, size - localRows.length);
+    return { [kind]: [...localRows, ...remote[kind]], more: remote.more };
+  } catch (error) {
+    // Keep the local collection usable when the cloud is offline.
+    if (!localRows.length) throw error;
+    return { [kind]: localRows, more: false };
+  }
+}
+
+async function editablePlaylist(id, user) {
+  const result = await netease.api("/api/v6/playlist/detail", { id, n: 0, s: 0 });
+  checkSession(user);
+  const info = playlistFromData(result.playlist, user.uid);
+  if (!info?.mine || info.fixed || info.id !== id) throw new Error("只能编辑自己创建的普通歌单");
+  return result.playlist;
+}
+
+async function writeTracks(user, id, op, ids) {
+  checkSession(user);
+  await netease.api("/api/playlist/manipulate/tracks", {
+    pid: id, op, trackIds: JSON.stringify(ids), ...(op === "update" ? {} : { imme: "true" }),
+  });
+  checkSession(user);
+  delete user.lists;
+  user.orders?.delete(id);
+  host.cache?.invalidate(["library/playlists", `playlist/${id}`]);
+}
+
+async function editTracks({ id, trackIds }, op) {
+  const user = signedIn();
+  id = cloudId(id);
+  if (!Array.isArray(trackIds) || !trackIds.length) throw new Error("请选择网易云歌曲");
+  const ids = [...new Set(trackIds.map(cloudId))];
+  await editablePlaylist(id, user);
+  return writeTracks(user, id, op, ids);
+}
+
+export async function addToPlaylist(params) {
+  return editTracks(params, "add");
+}
+
+export async function removeFromPlaylist(params) {
+  return editTracks(params, "del");
+}
+
+export async function movePlaylistTrack({ id, from, to, expected }) {
+  const user = signedIn();
+  id = cloudId(id);
+  const shown = expected ?? user.orders?.get(id);
+  if (!Array.isArray(shown) || ![from, to].every(i => Number.isSafeInteger(i) && i >= 0 && i < shown.length)) {
+    throw new Error("请刷新歌单后再排序");
+  }
+  if (from === to) return;
+  const raw = await editablePlaylist(id, user);
+  const ids = (raw.trackIds || []).map(t => cloudId(t.id));
+  if (ids.length !== Number(raw.trackCount) || ids.length !== shown.length ||
+      ids.some((key, i) => key !== String(shown[i])) || new Set(ids).size !== ids.length) {
+    throw new Error("歌单已变化或曲目不完整，请刷新后再排序");
+  }
+  const [moved] = ids.splice(from, 1);
+  ids.splice(to, 0, moved);
+  return writeTracks(user, id, "update", ids);
+}
+
 export async function library({ kind = "tracks", offset = 0 } = {}) {
   const start = Math.max(0, Number(offset) || 0);
   if (kind === "playlists") {
@@ -279,10 +436,7 @@ export async function library({ kind = "tracks", offset = 0 } = {}) {
     return { playlists: rows.slice(start, start + 100), more: start + 100 < rows.length };
   }
   if (kind === "albums" || kind === "artists") {
-    if (nas()) return nasPage(kind, start, 100);
-    const list = await local.scanForDisplay();
-    const all = kind === "albums" ? localAlbums(list) : localArtists(list);
-    return { [kind]: all.slice(start, start + 100), more: start + 100 < all.length };
+    return collectionPage(kind, start);
   }
   const page = nas()
     ? nasPage("tracks", start, PAGE)
@@ -414,8 +568,15 @@ export async function browse({ page } = {}) {
 // ── 详情页 ──
 
 export async function playlist({ id } = {}) {
-  const detail = await catalog.playlistDetail(id, auth.account()?.id);
+  const user = currentSession();
+  const detail = await catalog.playlistDetail(cloudId(id), user?.uid);
+  if (user) checkSession(user);
   if (!detail) throw Object.assign(new Error("歌单不存在"), { code: "unavailable" });
+  if (user && detail.mine && !detail.fixed) {
+    user.orders ??= new Map();
+    if (user.orders.size >= 20) user.orders.delete(user.orders.keys().next().value);
+    user.orders.set(String(id), detail.tracks.map(t => t.id));
+  }
   return detail;
 }
 
@@ -439,49 +600,7 @@ export async function album({ id, ...args } = {}) {
       ...(detailRevision ? { detailRevision, detailPaging: true } : {}),
     };
   }
-  const albumId = netease.numericId(id);
-  try {
-    // eapi 下 /api/v1/album/<id> 只返回元信息，曲目为空；用搜索按专辑 id 过滤补齐。
-    const data = await netease.api(`/api/v1/album/${albumId}`, {}, { timeout: 12000 });
-    const info = data.album || {};
-    const name = String(info.name || "");
-    const artists = (info.artists || []).map((a) => ({
-      id: String(a.id || ""),
-      name: String(a.name || ""),
-    }));
-    const seen = new Set();
-    let tracks = (info.songs || [])
-      .map(trackFromSong)
-      .filter((track) => track && !seen.has(track.id) && seen.add(track.id));
-    if (!tracks.length && name) {
-      const keyword = [name, artists[0]?.name || ""].join(" ").trim();
-      const found = await netease.api(
-        "/api/cloudsearch/pc",
-        { s: keyword, type: 1, offset: 0, limit: 30 },
-        { timeout: 12000 },
-      );
-      tracks = (found.result?.songs || [])
-        .filter((row) => String(row.al?.id || "") === albumId)
-        .map(trackFromSong)
-        .filter((track) => track && !seen.has(track.id) && seen.add(track.id));
-    }
-    return {
-      album: {
-        id: albumId,
-        name,
-        artists,
-        imageUrl: String(info.picUrl || ""),
-        trackCount: Number(info.size || tracks.length || 0),
-      },
-      tracks,
-    };
-  } catch (error) {
-    console.warn(`[unlock] album ${id}: ${error?.message || error}`);
-    return {
-      album: { id: String(id), name: "", trackCount: 0 },
-      tracks: [],
-    };
-  }
+  return catalog.cloudAlbum(cloudId(id), Boolean(currentSession()));
 }
 
 export async function artist({ id, ...args } = {}) {
@@ -509,14 +628,7 @@ export async function artist({ id, ...args } = {}) {
     };
     return Object.keys(options).length ? detail : withDetailNotice("artist", detail);
   }
-  const artistId = netease.numericId(id);
-  const data = await netease.api(`/api/v1/artist/${artistId}`, {}, { timeout: 12000 });
-  return {
-    artist: artistFromData(data.artist) || { id: artistId, name: "" },
-    tracks: (data.hotSongs || []).map(trackFromSong).filter(Boolean),
-    albums: (data.hotAlbums || []).map(albumFromData).filter(Boolean),
-    related: [],
-  };
+  return catalog.cloudArtist(cloudId(id), detailOptions("artist", args));
 }
 
 // ── 搜索：本地匹配 + 网络结果合并 ──
@@ -663,7 +775,7 @@ export function trackMenu({ track } = {}) {
   if (local.isLocalId(track?.id)) items.push(nas()
     ? { id: "rescan", title: "刷新 NAS 曲库" }
     : { id: "rescan", title: "重新扫描本地曲库" });
-  return items;
+  return local.isLocalId(track?.id) ? { items, hide: ["addToPlaylist"] } : items;
 }
 
 export async function menuAction({ id, track } = {}) {
