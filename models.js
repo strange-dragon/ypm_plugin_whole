@@ -27,14 +27,18 @@ export function trackFromSong(song) {
 }
 
 // 网易云歌单 -> 宿主 Playlist。
-export function playlistFromData(raw) {
+export function playlistFromData(raw, uid = "") {
   if (!raw?.id) return null;
+  const mine = typeof uid === "string" && !!uid && String(raw.userId ?? raw.creator?.userId) === uid;
   const cover = raw.coverImgUrl || raw.picUrl || "";
   const tracks = Array.isArray(raw.tracks)
     ? raw.tracks.map(trackFromSong).filter(Boolean)
     : undefined;
   return {
     id: String(raw.id),
+    mine,
+    fixed: mine && Number(raw.specialType) === 5,
+    saved: !mine && raw.subscribed === true,
     name: String(raw.name || "未命名歌单"),
     ...(cover ? { imageUrl: String(cover) } : {}),
     ...(raw.description ? { description: String(raw.description).slice(0, 500) } : {}),

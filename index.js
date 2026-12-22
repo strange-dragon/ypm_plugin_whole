@@ -14,10 +14,13 @@ export async function account() {
 }
 
 export async function signIn() {
-  return auth.signIn();
+  const result = await auth.signIn();
+  session = null;
+  return result;
 }
 
 export async function signOut() {
+  session = null;
   return auth.signOut();
 }
 
@@ -127,23 +130,117 @@ async function nasDetail(kind, id, options = {}) {
   }
   return withDetailNotice(kind, response, true);
 }
-const NET_TTL = 5 * 60 * 1000;
-let netCache = { at: 0, uid: "", playlists: [], likedIds: [] };
+const NET_TTL = 30 * 1000;
+
+// Keep these requests independent: a failed playlist fetch must not cache an
+// empty list just because the heart request succeeded (or vice versa).
+let session;
+function currentSession() {
+  const uid = auth.account()?.id;
+  if (!uid) return null;
+  if (session?.uid !== uid) session = { uid };
+  return session;
+}
+
+async function cached(user, key, load) {
+  let entry = user[key];
+  if (!entry || Date.now() >= entry.until) {
+    entry = { until: Infinity, promise: load() };
+    user[key] = entry;
+    try {
+      await entry.promise;
+      entry.until = Date.now() + NET_TTL;
+    } catch (error) {
+      if (user[key] === entry) delete user[key];
+      throw error;
+    }
+  }
+  const value = await entry.promise;
+  if (currentSession() !== user) throw new Error("网易云账号已切换，请重试");
+  return value;
+}
+
+function hearts(user) {
+  return cached(user, "hearts", async () => new Set(await netease.likedIds(user.uid)));
+}
+
+export async function playlists() {
+  const user = currentSession();
+  if (!user) return [];
+  return cached(user, "lists", async () => {
+    const rows = await netease.userPlaylists(user.uid);
+    return rows.map(row => {
+      const playlist = playlistFromData(row, user.uid);
+      if (playlist && !playlist.mine) playlist.saved = true;
+      return playlist;
+    }).filter(Boolean);
+  });
+}
 
 async function netLibrary() {
-  const acc = auth.account();
-  if (!acc) return { uid: "", playlists: [], likedIds: [] };
-  const now = Date.now();
-  if (netCache.uid === acc.id && now - netCache.at < NET_TTL) return netCache;
-  let ok = false;
-  const [rows, ids] = await Promise.all([
-    netease.userPlaylists(acc.id).then((v) => { ok = true; return v; }).catch(() => []),
-    netease.likedIds(acc.id).then((v) => { ok = true; return v; }).catch(() => []),
-  ]);
-  const playlists = rows.map(playlistFromData).filter(Boolean);
-  const next = { at: ok ? now : 0, uid: acc.id, playlists, likedIds: ids };
-  netCache = next;
-  return next;
+  const user = currentSession();
+  if (!user) return { likedIds: [] };
+  const ids = await hearts(user).catch(() => []);
+  return { likedIds: [...ids] };
+}
+
+async function orderedSongs(ids) {
+  if (!ids.length) return [];
+  const songs = await netease.songsByIds(ids);
+  const rows = new Map(songs.map(trackFromSong).filter(Boolean).map(t => [t.id, t]));
+  return ids.map(id => rows.get(String(id))).filter(Boolean);
+}
+
+export async function liked({ offset = 0 } = {}) {
+  const user = currentSession();
+  if (!user) return { tracks: [], more: false };
+  const ids = [...await hearts(user)];
+  const start = Math.max(0, Number(offset) || 0);
+  const tracks = await orderedSongs(ids.slice(start, start + PAGE));
+  return { tracks, more: start + PAGE < ids.length };
+}
+
+function localHearts() {
+  const ids = host.storage.get("localHearts");
+  return new Set(Array.isArray(ids) ? ids : []);
+}
+
+export async function isLiked({ ids = [] } = {}) {
+  const user = currentSession();
+  const remote = ids.some(id => !local.isLocalId(id));
+  const cloud = user && remote ? await hearts(user) : new Set();
+  const files = ids.some(local.isLocalId) ? localHearts() : new Set();
+  return Object.fromEntries(ids.map(id => [String(id),
+    (local.isLocalId(id) ? files : cloud).has(String(id))]));
+}
+
+export async function like({ id, on } = {}) {
+  if (typeof on !== "boolean") throw new Error("红心状态无效");
+  if (local.isLocalId(id)) {
+    const files = localHearts();
+    if (on) files.add(String(id));
+    else files.delete(String(id));
+    host.storage.set("localHearts", [...files]);
+    return;
+  }
+  const user = currentSession();
+  if (!user) throw Object.assign(new Error("请先登录网易云音乐"), { code: "signIn" });
+  const song = netease.numericId(id);
+  await netease.setLiked(song, on);
+  if (currentSession() !== user) return;
+  if (user.hearts) {
+    const previous = await user.hearts.promise.catch(() => null);
+    if (previous) {
+      const next = new Set(previous);
+      next.delete(song);
+      user.hearts = {
+        until: Date.now() + NET_TTL,
+        promise: Promise.resolve(on ? new Set([song, ...next]) : next),
+      };
+    }
+  }
+  delete user.lists;
+  host.cache?.invalidate(["home", "library/tracks", "library/playlists", "playlist"]);
 }
 
 function localAlbums(list) {
@@ -178,8 +275,8 @@ function localArtists(list) {
 export async function library({ kind = "tracks", offset = 0 } = {}) {
   const start = Math.max(0, Number(offset) || 0);
   if (kind === "playlists") {
-    const { playlists } = await netLibrary();
-    return { playlists: playlists.slice(start, start + 100), more: start + 100 < playlists.length };
+    const rows = await playlists();
+    return { playlists: rows.slice(start, start + 100), more: start + 100 < rows.length };
   }
   if (kind === "albums" || kind === "artists") {
     if (nas()) return nasPage(kind, start, 100);
@@ -202,13 +299,7 @@ export async function library({ kind = "tracks", offset = 0 } = {}) {
     const likedStart = Math.max(0, start - localCount);
     const ids = net.likedIds.slice(likedStart, likedStart + need);
     if (ids.length) {
-      const songs = await netease.songsByIds(ids).catch(() => []);
-      const order = new Map(ids.map((id, i) => [String(id), i]));
-      const liked = songs
-        .map(trackFromSong)
-        .filter(Boolean)
-        .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
-      tracks.push(...liked);
+      tracks.push(...await orderedSongs(ids).catch(() => []));
     }
   }
   return { tracks, more: start + tracks.length < total };
@@ -229,12 +320,7 @@ export async function home() {
   let liked = [];
   if (net.likedIds.length) {
     const ids = net.likedIds.slice(0, 12);
-    const songs = await netease.songsByIds(ids).catch(() => []);
-    const order = new Map(ids.map((id, i) => [String(id), i]));
-    liked = songs
-      .map(trackFromSong)
-      .filter(Boolean)
-      .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+    liked = await orderedSongs(ids).catch(() => []);
   }
 
   const sections = [];
@@ -328,7 +414,7 @@ export async function browse({ page } = {}) {
 // ── 详情页 ──
 
 export async function playlist({ id } = {}) {
-  const detail = await catalog.playlistDetail(id);
+  const detail = await catalog.playlistDetail(id, auth.account()?.id);
   if (!detail) throw Object.assign(new Error("歌单不存在"), { code: "unavailable" });
   return detail;
 }

@@ -251,19 +251,33 @@ export async function songUrl(id, quality = "high") {
 }
 
 // 登录后：用户歌单（创建 + 收藏，含「我喜欢的音乐」）。
-export async function userPlaylists(uid, { limit = 1000, offset = 0 } = {}) {
-  const data = await api("/api/user/playlist", {
-    uid: numericId(uid),
-    limit,
-    offset,
-    includeVideo: true,
-  });
-  return Array.isArray(data.playlist) ? data.playlist : [];
+export async function userPlaylists(uid) {
+  const rows = new Map();
+  for (let offset = 0; offset < 100000;) {
+    const data = await api("/api/user/playlist", {
+      uid: numericId(uid), limit: 1000, offset, includeVideo: false,
+    });
+    if (!Array.isArray(data.playlist)) throw new Error("网易云歌单数据无效");
+    const before = rows.size;
+    for (const row of data.playlist) {
+      if (row?.id) rows.set(String(row.id), row);
+    }
+    if (!data.more || rows.size === before) break;
+    offset += data.playlist.length;
+  }
+  return [...rows.values()];
+}
+
+export async function setLiked(id, on) {
+  const trackId = Number(numericId(id));
+  if (!Number.isSafeInteger(trackId) || trackId <= 0) throw new Error("无效的歌曲编号");
+  await api("/api/radio/like", { alg: "itembased", trackId, like: on, time: "3" });
 }
 
 // 登录后：红心歌曲 ID 列表。
 export async function likedIds(uid) {
   const data = await api("/api/song/like/get", { uid: numericId(uid) });
-  const list = data.ids || data.data?.ids || [];
-  return Array.isArray(list) ? list.map(String) : [];
+  const list = data.ids ?? data.data?.ids;
+  if (!Array.isArray(list)) throw new Error("网易云红心列表数据无效");
+  return list.map(String);
 }

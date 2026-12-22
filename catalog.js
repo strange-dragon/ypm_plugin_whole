@@ -88,12 +88,23 @@ export async function newSongs(limit = 12) {
 }
 
 // 歌单详情（含曲目），供发现页点进歌单用。
-export async function playlistDetail(id) {
-  const data = await netease.api("/api/v3/playlist/detail", { id: String(id), n: 100 });
-  const playlist = playlistFromData(data.playlist);
+export async function playlistDetail(id, uid = "") {
+  const data = await netease.api("/api/v6/playlist/detail", { id: String(id), n: 100000, s: 0 });
+  const playlist = playlistFromData(data.playlist, uid);
   if (!playlist) return null;
-  const tracks = (data.playlist?.tracks || []).map(trackFromSong).filter(Boolean);
-  return { ...playlist, tracks };
+  const entries = data.playlist.trackIds;
+  if (!Array.isArray(entries) || !entries.length) return { ...playlist, tracks: playlist.tracks || [] };
+  const tracks = new Map((playlist.tracks || []).map(t => [t.id, t]));
+  const ids = entries.map(entry => String(entry.id));
+  const missing = ids.filter(key => !tracks.has(key));
+  for (let i = 0; i < missing.length; i += 200) {
+    const batch = await netease.songsByIds(missing.slice(i, i + 200));
+    for (const song of batch) {
+      const track = trackFromSong(song);
+      if (track) tracks.set(track.id, track);
+    }
+  }
+  return { ...playlist, tracks: ids.map(key => tracks.get(key)).filter(Boolean) };
 }
 
 // 榜单详情。
